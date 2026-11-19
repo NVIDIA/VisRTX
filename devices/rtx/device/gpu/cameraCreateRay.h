@@ -100,7 +100,9 @@ VISRTX_DEVICE Ray rayBufferCreateRay(const CameraGPUData &c, uvec2 pixel)
 
   const size_t i = size_t(pixel.y) * rb.size.x + pixel.x;
   ray.org = rb.org ? rb.org[i] : c.pos;
-  ray.dir = normalize(rb.dir ? rb.dir[i] : c.dir);
+  // Select values, not an address shared by global ray data and constant
+  // camera data, before passing the direction to normalize by reference.
+  ray.dir = normalize(rb.dir ? vec3(rb.dir[i]) : vec3(c.dir));
   if (rb.tmin)
     ray.t.lower = rb.tmin[i];
   if (rb.tmax)
