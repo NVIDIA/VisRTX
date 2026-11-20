@@ -58,6 +58,9 @@ struct PreparationStream
   cudaStream_t stream() const;
   cudaStream_t renderStream() const;
 
+  // Wait on the host before releasing resources read by the render stream.
+  cudaError_t waitForRenderCompletion() const;
+
   // GPU-side ordering; neither blocks the host. The first asks CUDA whether
   // the render stream is idle, so no submission site has to announce itself,
   // and is skipped when it is: an event recorded on an idle stream is already
@@ -133,6 +136,15 @@ inline cudaStream_t PreparationStream::stream() const
 inline cudaStream_t PreparationStream::renderStream() const
 {
   return m_renderStream;
+}
+
+inline cudaError_t PreparationStream::waitForRenderCompletion() const
+{
+  // Only a successful query establishes completion. Otherwise wait and
+  // return the synchronization result.
+  return cudaStreamQuery(m_renderStream) == cudaSuccess
+      ? cudaSuccess
+      : cudaStreamSynchronize(m_renderStream);
 }
 
 inline cudaError_t PreparationStream::orderAfterRender()

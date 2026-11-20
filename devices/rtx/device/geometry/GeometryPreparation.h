@@ -130,10 +130,6 @@ struct GeometryPreparation
   size_t position(const Geometry *geometry) const;
   // Launches the small batch, reads back, waits. Fails all queued on error.
   cudaError_t flush();
-  // A host-blocking wait for rendering (skipped when the render stream is
-  // idle), for callers about to release memory that render work may still
-  // read. PreparationStream::orderAfterRender() is the GPU-side dependency.
-  cudaError_t retireRender();
 
   bool uploadingInputs() const;
   bool pending() const;

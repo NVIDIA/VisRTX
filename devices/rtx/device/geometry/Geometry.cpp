@@ -129,7 +129,7 @@ void Geometry::commitParameters()
   const bool retain = canRetainPreparationInputs();
   const bool retired = retain
       || deviceState()->preparation.check(this,
-          deviceState()->preparation.retireRender(),
+          deviceState()->preparationStream.waitForRenderCompletion(),
           "retiring previous geometry inputs");
   if (!retired)
     markPreparationFailed(Retry::Commit);
