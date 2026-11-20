@@ -213,7 +213,7 @@ VISRTX_DEVICE  float woodcockSampleDistance(ScreenSample &ss,
 
   GridTraversal trav(objRay, field.grid.dims, field.grid.objectBounds);
   while (trav.valid()) {
-    const float2 bounds = __ldg(&field.grid.opacityBounds[trav.cellIndex]);
+    const float2 bounds = __ldg(&svv.opacityBounds[trav.cellIndex]);
     const float σ_min =
         opacityToExtinction(bounds.x, svv.oneOverUnitDistance);
     const float σ_maj =
@@ -319,7 +319,7 @@ VISRTX_DEVICE  void woodcockRatioTrackTransmittance(ScreenSample &ss,
 
   GridTraversal trav(objRay, field.grid.dims, field.grid.objectBounds);
   while (trav.valid()) {
-    const float2 bounds = __ldg(&field.grid.opacityBounds[trav.cellIndex]);
+    const float2 bounds = __ldg(&svv.opacityBounds[trav.cellIndex]);
     const float σ_min =
         opacityToExtinction(bounds.x, svv.oneOverUnitDistance);
     const float σ_maj =
@@ -423,7 +423,7 @@ VISRTX_DEVICE  float latticeRayMarchVolume(ScreenSample &ss,
     if (opacity >= MAX_OPACITY_THRESHOLD)
       break;
 
-    const float2 bounds = __ldg(&field.grid.opacityBounds[trav.cellIndex]);
+    const float2 bounds = __ldg(&svv.opacityBounds[trav.cellIndex]);
     const float maxOpacity = bounds.y;
     if (maxOpacity <= 0.f) {
       trav.next();

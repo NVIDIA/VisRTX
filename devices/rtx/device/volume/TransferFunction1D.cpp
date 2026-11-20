@@ -40,7 +40,9 @@ TransferFunction1D::TransferFunction1D(DeviceGlobalState *d)
 
 TransferFunction1D::~TransferFunction1D()
 {
-  cleanup();
+  deviceState()->preparationStream.waitForRenderCompletion();
+  cleanupTexture();
+  releaseOpacityBounds();
 }
 
 void TransferFunction1D::commitParameters()
@@ -77,7 +79,6 @@ void TransferFunction1D::finalize()
   if (!m_field) {
     reportMessage(ANARI_SEVERITY_WARNING,
         "missing parameter 'value' on transferFunction1D ANARIVolume");
-    return;
   }
 
   if (m_unitDistance <= 0.f) {
@@ -87,16 +88,61 @@ void TransferFunction1D::finalize()
     m_unitDistance = 1e-6f;
   }
 
+  const bool fieldValid = m_field && m_field->isValid();
+  const auto completion =
+      deviceState()->preparationStream.waitForRenderCompletion();
+  if (completion != cudaSuccess) {
+    // Free or destroy nothing; the volume stays unrendered until the next
+    // successful finalize recovers it.
+    setBoundsReady(false);
+    reportMessage(ANARI_SEVERITY_ERROR,
+        "failed to retire transferFunction1D render consumers: %s",
+        cudaGetErrorString(completion));
+    return;
+  }
+
+  if (!fieldValid) {
+    releaseOpacityBounds();
+    setBoundsReady(false);
+    return;
+  }
+
   discritizeTFData();
   createTFTexture();
-  m_field->m_uniformGrid.computeOpacityBounds(
-      deviceState()->stream, m_textureObject, m_tfDim, m_valueRange);
+  const size_t numCells = m_field->m_uniformGrid.numCells();
+  if (m_opacityBoundsCells != numCells) {
+    releaseOpacityBounds();
+    const auto allocation =
+        cudaMalloc(&m_opacityBounds, numCells * sizeof(float2));
+    if (allocation != cudaSuccess) {
+      setBoundsReady(false);
+      reportMessage(ANARI_SEVERITY_ERROR,
+          "failed to allocate transferFunction1D opacity bounds: %s",
+          cudaGetErrorString(allocation));
+      return;
+    }
+    m_opacityBoundsCells = numCells;
+  }
+  m_field->m_uniformGrid.computeOpacityBounds(deviceState()->stream,
+      m_opacityBounds,
+      m_textureObject,
+      m_tfDim,
+      m_valueRange);
+  const auto launch = cudaGetLastError();
+  if (launch != cudaSuccess) {
+    setBoundsReady(false);
+    reportMessage(ANARI_SEVERITY_ERROR,
+        "failed to launch transferFunction1D opacity bounds bake: %s",
+        cudaGetErrorString(launch));
+    return;
+  }
+  setBoundsReady(true);
   upload();
 }
 
 bool TransferFunction1D::isValid() const
 {
-  return m_field && m_field->isValid();
+  return m_field && m_field->isValid() && m_boundsReady;
 }
 
 VolumeGPUData TransferFunction1D::gpuData() const
@@ -106,6 +152,10 @@ VolumeGPUData TransferFunction1D::gpuData() const
   retval.bounds = m_field->bounds();
   retval.stepSize = m_field->stepSize();
   retval.data.tf1d.tfTex = m_textureObject;
+  retval.data.tf1d.opacityBounds =
+      m_boundsReady && m_opacityBoundsCells == m_field->m_uniformGrid.numCells()
+      ? m_opacityBounds
+      : nullptr;
   retval.data.tf1d.valueRange = m_valueRange;
   retval.data.tf1d.oneOverUnitDistance = 1.0f / m_unitDistance;
   retval.data.tf1d.field = m_field->index();
@@ -169,7 +219,7 @@ void TransferFunction1D::discritizeTFData()
 
 void TransferFunction1D::createTFTexture()
 {
-  cleanup();
+  cleanupTexture();
 
   if (m_tf.empty())
     return;
@@ -202,7 +252,7 @@ void TransferFunction1D::createTFTexture()
   cudaCreateTextureObject(&m_textureObject, &resDesc, &texDesc, nullptr);
 }
 
-void TransferFunction1D::cleanup()
+void TransferFunction1D::cleanupTexture()
 {
   if (m_textureObject)
     cudaDestroyTextureObject(m_textureObject);
@@ -210,6 +260,21 @@ void TransferFunction1D::cleanup()
     cudaFreeArray(m_cudaArray);
   m_textureObject = {};
   m_cudaArray = {};
+}
+
+void TransferFunction1D::releaseOpacityBounds()
+{
+  cudaFree(m_opacityBounds);
+  m_opacityBounds = nullptr;
+  m_opacityBoundsCells = 0;
+}
+
+void TransferFunction1D::setBoundsReady(bool ready)
+{
+  if (m_boundsReady != ready) {
+    m_boundsReady = ready;
+    deviceState()->objectUpdates.lastVolumeBLASChange = helium::newTimeStamp();
+  }
 }
 
 } // namespace visrtx
