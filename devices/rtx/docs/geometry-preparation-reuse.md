@@ -168,7 +168,7 @@ sides. Nothing in it locks: calls are serialized by the scene-update path.
   published only on success. Group/World failure state prevents failed builds
   from being treated as ready and permits a later retry.
 - Parameter-reference replacement and last-public-release privatization require
-  completed old render consumers. `GeometryPreparation::retireRender()`
+  completed old render consumers. `PreparationStream::waitForRenderCompletion()`
   asks `cudaStreamQuery` whether the render stream is idle and synchronizes it
   only when it is not, so frame submission, denoising, channel resolution,
   transfer-function opacity bounds and isosurface brick preparation need no

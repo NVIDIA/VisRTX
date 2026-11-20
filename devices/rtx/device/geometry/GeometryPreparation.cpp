@@ -84,7 +84,7 @@ cudaError_t GeometryPreparation::waitForHostReaders()
 
 cudaError_t GeometryPreparation::waitForDeviceReaders()
 {
-  auto completion = retireRender();
+  auto completion = m_stream.waitForRenderCompletion();
   if (completion == cudaSuccess && pending())
     completion = flush();
   return completion;
@@ -247,16 +247,6 @@ bool GeometryPreparation::finish(Geometry *geometry)
   // Also establishes an explicit boundary for legacy default-stream consumers.
   return check(geometry, cudaGetLastError(), "launch")
       && check(geometry, flush(), "execution completion");
-}
-
-cudaError_t GeometryPreparation::retireRender()
-{
-  // Anything but success, a failed query included, takes the wait: only a
-  // completed stream permits releasing what its work reads.
-  const auto renderStream = m_stream.renderStream();
-  return cudaStreamQuery(renderStream) == cudaSuccess
-      ? cudaSuccess
-      : cudaStreamSynchronize(renderStream);
 }
 
 bool GeometryPreparation::uploadingInputs() const
