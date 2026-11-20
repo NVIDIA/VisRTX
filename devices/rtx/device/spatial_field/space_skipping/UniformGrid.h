@@ -50,14 +50,14 @@ struct UniformGrid
   // used as a constant lower bound for residual / decomposition tracking; max
   // is the Woodcock majorant.
   void computeOpacityBounds(CUstream stream,
+      float2 *opacityBounds,
       cudaTextureObject_t cm,
       size_t cmSize,
-      box1 cmRange = {0.f, 1.f});
+      box1 cmRange = {0.f, 1.f}) const;
 
   size_t numCells() const;
 
   box1 *m_valueRanges = nullptr;
-  float2 *m_opacityBounds = nullptr; // .x = min, .y = max
   ivec3 m_dims;
   ivec3 m_fieldDims;
   box3 m_objectBounds;

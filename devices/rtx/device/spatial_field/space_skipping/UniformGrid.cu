@@ -161,10 +161,8 @@ void UniformGrid::init(ivec3 dims, box3 objectBounds)
   size_t n = numCells();
 
   cudaFree(m_valueRanges);
-  cudaFree(m_opacityBounds);
 
   cudaMalloc(&m_valueRanges, n * sizeof(box1));
-  cudaMalloc(&m_opacityBounds, n * sizeof(float2));
 }
 
 void UniformGrid::computeValueRanges(const SpatialFieldGPUData &sfgd)
@@ -234,10 +232,8 @@ void UniformGrid::computeValueRanges(const SpatialFieldGPUData &sfgd)
 void UniformGrid::cleanup()
 {
   cudaFree(m_valueRanges);
-  cudaFree(m_opacityBounds);
 
   m_valueRanges = nullptr;
-  m_opacityBounds = nullptr;
 }
 
 UniformGridData UniformGrid::gpuData() const
@@ -246,17 +242,19 @@ UniformGridData UniformGrid::gpuData() const
   grid.dims = m_dims;
   grid.objectBounds = m_objectBounds;
   grid.valueRanges = m_valueRanges;
-  grid.opacityBounds = m_opacityBounds;
   return grid;
 }
 
-void UniformGrid::computeOpacityBounds(
-    CUstream stream, cudaTextureObject_t cm, size_t cmSize, box1 cmRange)
+void UniformGrid::computeOpacityBounds(CUstream stream,
+    float2 *opacityBounds,
+    cudaTextureObject_t cm,
+    size_t cmSize,
+    box1 cmRange) const
 {
   size_t n = numCells();
   size_t numThreads = 1024;
   computeOpacityBoundsGPU<<<iDivUp(n, numThreads), numThreads, 0, stream>>>(
-      m_opacityBounds, m_valueRanges, cm, n, cmSize, cmRange);
+      opacityBounds, m_valueRanges, cm, n, cmSize, cmRange);
 }
 
 } // namespace visrtx

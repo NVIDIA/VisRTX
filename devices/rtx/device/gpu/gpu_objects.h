@@ -554,8 +554,6 @@ struct UniformGridData
   ivec3 dims;
   box3 objectBounds;
   box1 *valueRanges; // min/max ranges
-  float2 *opacityBounds; // Per-cell α bounds (.x = min, .y = max) over the TF
-                         // lookup.
 };
 
 enum class SpatialFieldFilter : uint8_t
@@ -653,6 +651,7 @@ enum class VolumeType
 
 struct TF1DVolumeGPUData
 {
+  float2 *opacityBounds{nullptr}; // Per-cell opacity: .x = min, .y = max
   DeviceObjectIndex field;
   cudaTextureObject_t tfTex{};
   box1 valueRange;

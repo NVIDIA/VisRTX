@@ -176,7 +176,9 @@ sides. Nothing in it locks: calls are serialized by the scene-update path.
   synchronize and reports that result. Scene submission remains serialized.
   Handling a CUDA error uses unconditional drains, not the query, before
   storage can be retired or retried. Rejected input (`reject()`) is not a CUDA
-  error and does no stream work.
+  error and does no stream work. `TransferFunction1D` owns its per-volume
+  opacity-bounds buffer and waits for render completion before freeing that
+  buffer or destroying its transfer-function texture.
 
 The existing shared-array, privatization, frame, denoiser and isosurface tests
 exercise the producer paths.

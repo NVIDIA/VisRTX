@@ -50,7 +50,9 @@ struct TransferFunction1D : public Volume
   VolumeGPUData gpuData() const override;
   void discritizeTFData();
   void createTFTexture();
-  void cleanup();
+  void cleanupTexture();
+  void releaseOpacityBounds();
+  void setBoundsReady(bool ready);
 
   helium::ChangeObserverPtr<Array1D> m_color;
   helium::ChangeObserverPtr<Array1D> m_opacity;
@@ -64,6 +66,10 @@ struct TransferFunction1D : public Volume
 
   std::vector<vec4> m_tf;
   int m_tfDim{256};
+
+  float2 *m_opacityBounds{nullptr};
+  size_t m_opacityBoundsCells{0};
+  bool m_boundsReady{false};
 
   cudaArray_t m_cudaArray{};
   cudaTextureObject_t m_textureObject{};
