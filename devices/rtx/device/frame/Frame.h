@@ -94,7 +94,6 @@ struct Frame : public helium::BaseFrame, public DeviceObject<FrameGPUData>
 
   //// Data ////
 
-  float m_invFrameID{1.f};
   int m_perPixelBytes{1};
   bool m_denoise{false};
   bool m_denoiseUsingAlbedo{false};

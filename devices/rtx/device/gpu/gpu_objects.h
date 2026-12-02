@@ -1069,7 +1069,6 @@ struct FramebufferGPUData
   FrameBuffers buffers;
   int frameID;
   int checkerboardID;
-  float invFrameID;
   glm::uvec2 size;
   glm::vec2 invSize;
 };
