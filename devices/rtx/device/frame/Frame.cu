@@ -379,24 +379,31 @@ bool isValidNormalType(ANARIDataType t)
 
 // Resolve accumulated albedo (sum over samples) or normal (unnormalized sum)
 // into the channel's mapped representation. `out` is tightly packed with
-// `anari::sizeOf(type)` bytes per pixel.
+// `anari::sizeOf(type)` bytes per pixel. Normalizes by the same per-pixel
+// sample count and source pixel as the color and denoiser-input kernels.
 __global__ void resolveVec3Channel(const vec3 *__restrict__ accum,
     uint8_t *__restrict__ out,
-    uint32_t numPixels,
+    uvec2 size,
     ANARIDataType type,
     bool isNormal,
-    float invFrameID)
+    int frameID,
+    int checkerboardID)
 {
   const uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
-  if (idx >= numPixels)
+  if (idx >= size.x * size.y)
     return;
 
-  vec3 v = accum[idx];
-  if (isNormal) {
-    const float len = glm::length(v);
-    v = len > 0.f ? v / len : vec3(0.f);
-  } else {
-    v *= invFrameID;
+  uint32_t srcIdx;
+  int divisor;
+  vec3 v(0.f);
+  if (resolveSample(idx, size, frameID, checkerboardID, srcIdx, divisor)) {
+    v = accum[srcIdx];
+    if (isNormal) {
+      const float len = glm::length(v);
+      v = len > 0.f ? v / len : vec3(0.f);
+    } else {
+      v *= 1.0f / float(divisor);
+    }
   }
 
   switch (type) {
@@ -428,6 +435,7 @@ Frame::Frame(DeviceGlobalState *d) : helium::BaseFrame(d), m_denoiser(d)
   // Preparation can reject the first render before newFrame() initializes it.
   data().fb.frameID = 0;
   data().mdlAnimationTime = 0.f;
+  data().fb.checkerboardID = -1;
   cudaEventCreate(&m_eventStart);
   cudaEventCreate(&m_eventEnd);
 
@@ -1096,16 +1104,18 @@ void Frame::resolveVec3Buffer(const DeviceBuffer &accum,
     bool isNormal)
 {
   auto &state = *deviceState();
-  const uint32_t nPixels = uint32_t(numPixels());
+  const auto &fb = data().fb;
+  const uint32_t nPixels = fb.size.x * fb.size.y;
   const uint32_t blockSize = 256;
   const uint32_t gridSize = (nPixels + blockSize - 1) / blockSize;
   resolveVec3Channel<<<gridSize, blockSize, 0, state.stream>>>(
       accum.ptrAs<vec3>(),
       out.dataDevice(),
-      nPixels,
+      fb.size,
       type,
       isNormal,
-      m_invFrameID);
+      fb.frameID,
+      fb.checkerboardID);
 }
 
 void *Frame::mapAlbedoBuffer(bool gpu)
@@ -1244,7 +1254,6 @@ void Frame::newFrame()
         checkerboarding() ? ((hd.fb.checkerboardID + 1) & 0x3) : -1;
   }
 
-  hd.fb.invFrameID = m_invFrameID = 1.f / (hd.fb.frameID + 1);
   m_frameChanged = false;
 }
 
