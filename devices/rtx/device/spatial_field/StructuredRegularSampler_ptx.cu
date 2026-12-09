@@ -44,7 +44,6 @@ VISRTX_CALLABLE float __direct_callable__sampleDistanceStructuredRegular(
     ScreenSample *ss,
     const VolumeHit *hit,
     vec3 *albedo,
-    float *extinction,
     bool *didScatter,
     vec3 *normal)
 {
@@ -58,7 +57,6 @@ VISRTX_CALLABLE float __direct_callable__sampleDistanceStructuredRegular(
       samplerState,
       field,
       *albedo,
-      *extinction,
       *didScatter,
       normal);
 }
@@ -79,16 +77,12 @@ __direct_callable__ratioTrackTransmittanceStructuredRegular(
 VISRTX_CALLABLE float __direct_callable__rayMarchVolumeStructuredRegular(
     ScreenSample *ss,
     const VolumeHit *hit,
-    vec3 *color,
-    vec3 *normal,
-    float *opacity,
-    float invSamplingRate)
+    VolumeMarch *march)
 {
   const auto &field =
       getSpatialFieldData(*ss->frameData, hit->volume->data.tf1d.field);
   SamplerStateBox<StructuredRegularSamplerState> stateBox;
   auto &samplerState = stateBox.state;
   initStructuredRegularSampler(samplerState, &field);
-  return detail::latticeRayMarchVolume(
-      *ss, *hit, samplerState, field, color, normal, *opacity, invSamplingRate);
+  return detail::latticeRayMarchVolume(*ss, *hit, samplerState, field, *march);
 }

@@ -54,30 +54,12 @@ namespace visrtx {
 
 constexpr float PATH_CONTRIBUTION_EPSILON = 1.0e-8f;
 constexpr float ATTENUATION_EPSILON = std::numeric_limits<float>::epsilon();
-constexpr float INV_4PI = 1.0f / (4.0f * kPi);
 // Pre-shadow skip: a contribution below SHADOW_SKIP_EPSILON can't survive RGB
 // quantisation even unattenuated, so skipping the trace entirely costs nothing.
 constexpr float SHADOW_SKIP_EPSILON = 1.0e-5f;
-// RR start depth. Volume scatter engages earlier — throughput shrinks by
-// medium albedo each scatter, so dense regions need RR sooner. Surface
-// bounces don't shrink throughput so reliably; keep their conservative
-// threshold.
 constexpr int RUSSIAN_ROULETTE_START_DEPTH = 3;
-constexpr int RUSSIAN_ROULETTE_START_DEPTH_VOLUME = 1;
-constexpr float VOLUME_SCATTER_EPSILON = 1.0e-4f;
 
 DECLARE_FRAME_DATA(frameData)
-
-struct VolumeDistanceSample
-{
-  bool didScatter;
-  vec3 albedo;
-  float depth;
-  vec3 normal;
-  float extinction;
-  uint32_t objID;
-  uint32_t instID;
-};
 
 struct SampleDetails
 {
@@ -120,10 +102,6 @@ VISRTX_DEVICE bool shouldTerminatePath(ScreenSample &ss,
   if (!useRussianRoulette || depth < rrStartDepth)
     return false;
 
-  // Survival cap. Surface default 0.95 keeps contributing paths alive
-  // (bouncing is cheap). White-smoke / dense-cloud volumes keep
-  // max(contribution) near 1 forever; the lower 0.5 cap forces probabilistic
-  // termination so the warp doesn't pin on the longest lane.
   const float maxContribution =
       glm::max(contribution.x, glm::max(contribution.y, contribution.z));
   const float survivalProb = glm::min(maxSurvivalProb, maxContribution);
@@ -509,51 +487,6 @@ VISRTX_DEVICE SurfaceLightSample sampleLights(ScreenSample &ss,
       li.hasAreaProxy};
 }
 
-VISRTX_DEVICE LightSample sampleLightsVolume(
-    ScreenSample &ss, const FrameGPUData &frameData, const vec3 &origin)
-{
-  const PickedCandidate pick = pickCandidate(ss, frameData);
-  if (!pick.valid)
-    return {};
-
-  if (pick.isAmbient) {
-    // Uniform-sphere sample (pdf 1/(4π)) to match the isotropic phase function.
-    const auto &rp = frameData.renderer;
-    const vec3 dir = randomDir(ss.rs);
-    return LightSample{rp.ambientColor * rp.ambientIntensity,
-        dir,
-        std::numeric_limits<float>::max(),
-        pick.pickPdf * INV_4PI};
-  }
-
-  const auto &li = frameData.world.lightInstances[pick.instance];
-  auto ls =
-      sampleLight(ss, origin, li.lightIndex, li.xfm, li.surfaceInstanceIndex);
-  ls.pdf *= pick.pickPdf;
-  return ls;
-}
-
-VISRTX_DEVICE
-VolumeDistanceSample sampleVolumeDistance(
-    ScreenSample &ss, Ray ray, bool needNormal)
-{
-  VolumeDistanceSample volumeHit = {
-      false, vec3(0.0f), ray.t.upper, vec3(0.0f), 0.0f, ~0u, ~0u};
-
-  // Skip the gradient-based normal computation on non-primary bounces.
-  volumeHit.depth = sampleDistanceAllVolumes(ss,
-      ray,
-      RayType::PRIMARY,
-      ray.t.upper,
-      volumeHit.albedo,
-      volumeHit.extinction,
-      volumeHit.didScatter,
-      volumeHit.objID,
-      volumeHit.instID,
-      needNormal ? &volumeHit.normal : nullptr);
-  return volumeHit;
-}
-
 VISRTX_GLOBAL void __closesthit__shading()
 {
   ray::populateHit();
@@ -711,55 +644,13 @@ VISRTX_GLOBAL void __raygen__()
       float volumeUpperBound = surfaceHit.foundHit ? surfaceHit.t : ray.t.upper;
       auto volumeRay = Ray{ray.org, ray.dir, {ray.t.lower, volumeUpperBound}};
 
-      auto volumeSample = sampleVolumeDistance(ss, volumeRay, isFirstBounce);
+      auto volumeSample = sampleDistanceAllVolumes(
+          ss, volumeRay, RayType::PRIMARY, isFirstBounce);
 
-      if (volumeSample.didScatter) {
-        const vec3 scatterPos = ray.org + ray.dir * volumeSample.depth;
-
-        {
-          LightSample lightSample =
-              sampleLightsVolume(ss, frameData, scatterPos);
-          // Gate on a positive pdf, NOT a fixed epsilon: a dim light's pick
-          // probability can make the joint pdf legitimately tiny, and dividing
-          // by it stays unbiased. An epsilon floor would drop those samples and
-          // render the dim light black — the very bright+dim case the power
-          // pick targets.
-          if (lightSample.pdf > 0.0f && lightSample.dist > 0.0f) {
-            const vec3 directLight = volumeSample.albedo * lightSample.radiance
-                * INV_4PI / lightSample.pdf;
-            const vec3 contribUpper = sampleContribution * directLight;
-            const float maxContrib = glm::max(
-                contribUpper.x, glm::max(contribUpper.y, contribUpper.z));
-            if (maxContrib >= SHADOW_SKIP_EPSILON) {
-              const float eps = VOLUME_SCATTER_EPSILON;
-              const Ray shadowRay = {
-                  scatterPos + lightSample.dir * eps,
-                  lightSample.dir,
-                  {eps, lightSample.dist},
-              };
-              // Adaptive RR knob: w in (0, 1] = maxContrib / 0.5. Dim rays
-              // raise the in-trace RR threshold so ratio-tracking kills them
-              // sooner. RR estimator stays unbiased; cap inside RR bounds
-              // amplification.
-              ss.shadowContribWeight = glm::min(1.0f, maxContrib * 2.0f);
-              const auto attenuation = surfaceShadowTransmittance(ss, shadowRay)
-                  * volumeShadowTransmittance(ss, shadowRay);
-              ss.shadowContribWeight = 1.0f;
-              sample.color += applyFogVisibility(
-                  contribUpper * attenuation, appearanceWeight);
-            }
-          }
-        }
-
+      if (volumeSample.event == VolumeEvent::TfAppearance) {
         accumulateValue(sample.opacity, 1.0f, sample.opacity);
 
-        // Record first-hit AOVs (object/instance id, depth, albedo, normal)
-        // BEFORE the contribution-based path termination below. A fully opaque
-        // but zero-albedo (black) volume scatters here, then drives
-        // sampleContribution to 0 via the albedo multiply — shouldTerminatePath
-        // would break out before these AOVs were written, leaving the object-id
-        // / depth / normal buffers unset for opaque-black regions. The AOVs are
-        // first-hit metadata, independent of the path's radiance contribution.
+        // A real event owns first-hit metadata even if it contributes no RGB.
         if (isFirstBounce) {
           setPixelIds(frameData.fb,
               ss.pixel,
@@ -775,25 +666,11 @@ VISRTX_GLOBAL void __raygen__()
           sample.normal = volumeNormal;
         }
 
-        sampleContribution *= volumeSample.albedo;
-        if (shouldTerminatePath(ss,
-                bounceDepth,
-                sampleContribution,
-                true,
-                RUSSIAN_ROULETTE_START_DEPTH_VOLUME,
-                /*maxSurvivalProb=*/0.5f))
-          break;
-
-        const vec3 scatterDir = randomDir(ss.rs);
-        ray = Ray{scatterPos + scatterDir * VOLUME_SCATTER_EPSILON, scatterDir};
-        lastScatterOrigin = ray.org;
-        // The volume NEE above already sampled the environment at this scatter
-        // point, so the continuation ray must not re-deposit it on a miss
-        // (bsdfPdf = 0 => w_bsdf = 0). Env MIS for volumes is left as-is.
-        bsdfPdf = 0.0f;
-        lastScatterWasSurface = false;
-        ++bounceDepth;
-        continue;
+        // Acceptance already accounts for opacity. TF color is the source at
+        // this event, not a scattering albedo or a direct-light candidate.
+        sample.color += applyFogVisibility(
+            sampleContribution * volumeSample.albedo, appearanceWeight);
+        break;
       }
 
       // An area light reached by a ray -- directly by the camera, or by a BSDF
@@ -829,8 +706,8 @@ VISRTX_GLOBAL void __raygen__()
         // is being shaded.
         const vec3 radiance =
             lightProxyRadiance(frameData, surfaceHit, lastScatterOrigin);
-        // Coverage pass-through is still camera visibility. Once either a
-        // surface or volume scatters, the proxy is indirect radiance owned by
+        // Coverage pass-through is still camera visibility. Once a
+        // surface scatters, the proxy is indirect radiance owned by
         // the first visible surface (if any), not another fog event.
         const vec3 visibleRadiance = isCameraRay ? fogSurface(frameData,
                                                        surfaceHit.hitpoint,
@@ -1081,7 +958,7 @@ VISRTX_GLOBAL void __raygen__()
         lastScatterOrigin = ray.org;
       }
 
-      if (!surfaceHit.foundHit && !volumeSample.didScatter) {
+      if (!surfaceHit.foundHit) {
         // Only never-scattered rays see the visible-only backdrop. Coverage
         // pass-throughs do not increment bounceDepth; reflection/transmission
         // do, and must retain illumination from hidden HDRIs.
@@ -1093,8 +970,6 @@ VISRTX_GLOBAL void __raygen__()
           const float pCosine = (lastScatterWasSurface && !isinf(bsdfPdf))
               ? fmaxf(0.0f, dot(ray.dir, lastScatterNs)) * kInvPi
               : 0.0f;
-          // Volume NEE owns its environment deposit (pdf=0); explicitly skip
-          // it even for an all-black map, rather than evaluating 0/0.
           const float wBsdf = isinf(bsdfPdf) ? 1.0f
               : bsdfPdf > 0.0f ? bsdfPdf / (bsdfPdf + pLight + pCosine)
                                : 0.0f;
@@ -1109,8 +984,8 @@ VISRTX_GLOBAL void __raygen__()
         break;
       }
 
-      // Only a surface bounce reaches here (volume scatter and coverage
-      // pass-through continue earlier, an environment miss breaks).
+      // Only a surface bounce reaches here; coverage pass-throughs continue
+      // earlier, and TF appearance and misses end the path.
       ++bounceDepth;
     }
 

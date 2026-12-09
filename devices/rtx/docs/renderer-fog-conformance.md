@@ -31,7 +31,7 @@ identify executable cases; no private fog evaluator supplies expected values.
 | 14 | Per-sample silhouette/depth edges | `TestRendererFogCoverage::testEdges` | All; 256 paired spp, independently pre-cued contribution colors; a wrong resolved-depth postprocess must disagree on at least eight mixed pixels |
 | 15 | Once-only secondary transport | `TestRendererFogTransport::testTransport`; `TestRendererFogBackground::testQualityIndirect` | Quality; 4096 spp reflection/refraction, controlled-radiance indirect emitters moved between two depths, secondary proxies, four-interface RR, both metrics and constant/image sources |
 | 16 | Light Proxies and illumination | `TestRendererFogInteractions::testProxy`, `testIllumination`, `testStraightThroughMatrix`, `testQualityProxyCoverage`; `TestRendererFogTransport::testTransport`; `TestRendererFogCoverage::testLighting` | All existing visibility policies; independent radiance/opaque references, hidden/unpickable proxies, unaffected illuminated receiver; Fast's exclusion is asserted, not added as a feature. `testLighting` is the AO-only control: fog preserves the ambient-occlusion contribution and direct lighting on fast/interactive/default and quality |
-| 17 | Volume-only and surfaces behind volumes | `TestRendererFogInteractions::testVolume`, `testJitteredVolume`, `testStraightThroughMatrix`, `testQualityVolume`; `TestRendererFogTransport::testIndirectVolume` | All; analytic emission-absorption or Beer survival, direct volume invariance, absorbing/scattering Quality cases, surface/proxy depth, no new fog after volume scattering |
+| 17 | Volume-only and surfaces behind volumes | `TestRendererFogInteractions::testVolume`, `testJitteredVolume`, `testStraightThroughMatrix`, `testQualityVolume`; `TestRendererFogTransport::testIndirectVolume` | All; analytic emission-absorption or Beer survival, direct volume invariance, black/colored Quality TF cases, surface/proxy depth, no new fog on indirect TF appearance |
 | 18 | Auxiliary meanings, full fog, cutouts | `RendererFogSupport.h::sameAuxiliary` (paired exact comparison used by `TestRendererFogCoverage`, `TestRendererFogDistance`, `TestRendererFogInteractions`, `TestRendererFogTransport`, `TestRendererFogBackground::testQualityIndirect`); `TestRendererFogCoverage::testDisabledChannels` | All; paired exact alpha/depth/primitive/object/instance IDs/normal/albedo across partial/full/none fog, live metadata/lighting controls |
 | 19 | Recommit, unset, recovery, accumulation | `TestRendererFog::testLifecycle`; `TestRendererFogDistance::testMetricLifecycle`; `TestRendererFogBackground::testLifecycle`; `TestRendererFogCoverage::testLayeredRecommit` | All; each active parameter, fresh/reused equivalence, mode/source/metric changes after four old accumulation frames, none/unset defaults |
 | 20 | Background invalidation and shared Worlds | `TestRendererFogBackground::testImage`, `testDirectionalHdri`, `testLifecycle`, `testResourceUnwinding`; `TestRendererFog::testLifecycle` | All; both metrics, flat/image/HDRI observed edits, two live Frames/Renderers sharing a World with different settings; an array edit whose map/unmap scope unwinds through an exception still publishes and invalidates dependent color, and interrupted frame mappings leave later renders intact |
@@ -71,7 +71,7 @@ identify executable cases; no private fog evaluator supplies expected values.
 - Quality camera survival/coverage: 4096 spp, two groups of 120 pixels;
   Hoeffding bounds .0511303 per pixel / .00466754 per group for unit-range
   observations (two-sided failure probability 1e-9 per assertion), plus numeric
-  tolerance. Paired scattering-volume lighting cancels in the surface-difference
+  tolerance. Paired TF appearance cancels in the surface-difference
   oracle. Volume-only RGB and all auxiliary channels remain paired-identical.
 
 The release cross-product explicitly runs background-source layers and layered
@@ -79,7 +79,7 @@ state transitions on all four names. Fast/interactive/default additionally run
 120 interaction cases each: two metrics × two sources × five modes
 (none/linear/exp/exp2/full) × three contribution types (backdrop/surface/proxy) ×
 volume present/absent. Fast's absent proxy is an expected unchanged backdrop,
-not a skipped case. Quality's corresponding absorbing/scattering/coverage
+not a skipped case. Quality's corresponding black/colored TF and coverage
 matrix and indirect volume/proxy references are separate cases above. All
 background forms and background lifecycle cases run under both metrics.
 

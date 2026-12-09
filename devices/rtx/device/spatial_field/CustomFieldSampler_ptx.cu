@@ -111,7 +111,6 @@ VISRTX_CALLABLE vec3 __direct_callable__sampleNormalCustom(
 VISRTX_CALLABLE float __direct_callable__sampleDistanceCustom(ScreenSample *ss,
     const VolumeHit *hit,
     vec3 *albedo,
-    float *extinction,
     bool *didScatter,
     vec3 *normal)
 {
@@ -125,7 +124,6 @@ VISRTX_CALLABLE float __direct_callable__sampleDistanceCustom(ScreenSample *ss,
       samplerState,
       field,
       *albedo,
-      *extinction,
       *didScatter,
       normal);
 }
@@ -144,16 +142,12 @@ VISRTX_CALLABLE void __direct_callable__ratioTrackTransmittanceCustom(
 
 VISRTX_CALLABLE float __direct_callable__rayMarchVolumeCustom(ScreenSample *ss,
     const VolumeHit *hit,
-    vec3 *color,
-    vec3 *normal,
-    float *opacity,
-    float invSamplingRate)
+    VolumeMarch *march)
 {
   const auto &field =
       getSpatialFieldData(*ss->frameData, hit->volume->data.tf1d.field);
   VolumeSamplingState samplerState;
   initSamplerState(samplerState, field);
 
-  return detail::latticeRayMarchVolume(
-      *ss, *hit, samplerState, field, color, normal, *opacity, invSamplingRate);
+  return detail::latticeRayMarchVolume(*ss, *hit, samplerState, field, *march);
 }

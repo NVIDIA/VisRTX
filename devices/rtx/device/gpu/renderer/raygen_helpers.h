@@ -83,8 +83,9 @@ VISRTX_DEVICE float volumeShadowOpacity(ScreenSample &ss, const Ray &r)
 //   static VISRTX_DEVICE constexpr bool appliesFog()
 // saying whether camera-visible surfaces are depth-cued (VISRTX_RENDERER_FOG).
 // Diagnostic policies return false and compile the fog lookups out.
-template <typename ShadingPolicy>
-VISRTX_DEVICE void renderPixel(FrameGPUData &frameData, ScreenSample ss)
+template <typename ShadingPolicy, bool Interactive = false>
+VISRTX_DEVICE void renderPixel(
+    FrameGPUData &frameData, ScreenSample ss)
 {
   auto &rendererParams = frameData.renderer;
 
@@ -129,9 +130,13 @@ VISRTX_DEVICE void renderPixel(FrameGPUData &frameData, ScreenSample ss)
     constexpr float MIN_NORMAL_LENGTH = 1e-6f;
     const vec3 FALLBACK_NORMAL(0.f, 0.f, 0.f);
 
-    // Transparency traversal loop. For T=0 (opaque), luminance(remainingT) ==
-    // 1 - outputOpacity.
-    while (luminance(remainingT) > 1.f - OPACITY_THRESHOLD) {
+    // TF appearance can be HDR, independent of the scene's light sources.
+    const bool trackVolumeT = Interactive
+        && frameData.world.numVolumeInstances != 0;
+    while (trackVolumeT ? glm::any(glm::greaterThan(remainingT, vec3(0.f)))
+                        : luminance(remainingT) > 1.f - OPACITY_THRESHOLD) {
+      const bool recordIds =
+          isVeryFirstRay && luminance(remainingT) > 1.f - OPACITY_THRESHOLD;
       ray.t.upper = tmax;
 
       SurfaceHit surfaceHit;
@@ -148,6 +153,7 @@ VISRTX_DEVICE void renderPixel(FrameGPUData &frameData, ScreenSample ss)
       vec3 volumeColor(0.f);
       vec3 volumeNormal(0.f);
       float volumeOpacity = 0.f;
+      float volumeT = 1.f;
       uint32_t volObjID = ~0u;
       uint32_t volInstID = ~0u;
 
@@ -158,9 +164,12 @@ VISRTX_DEVICE void renderPixel(FrameGPUData &frameData, ScreenSample ss)
           rendererParams.inverseVolumeSamplingRate,
           volumeColor,
           volumeOpacity,
+          trackVolumeT ? &volumeT : nullptr,
           volObjID,
           volInstID,
           &volumeNormal);
+
+      outputColor += remainingT * volumeColor;
 
       bool volumeHit = volumeDepth < hitDist;
       if (volumeHit) {
@@ -168,17 +177,17 @@ VISRTX_DEVICE void renderPixel(FrameGPUData &frameData, ScreenSample ss)
         const vec3 outputVolumeNormal = volumeNormalLength > MIN_NORMAL_LENGTH
             ? volumeNormal * (1.f / volumeNormalLength)
             : FALLBACK_NORMAL;
-        outputColor += remainingT * volumeColor;
         accumulateValue(outputAlbedo, volumeColor, outputOpacity);
         accumulateNormal(outputNormal, outputVolumeNormal, outputOpacity);
-        accumulateValue(outputOpacity, volumeOpacity, outputOpacity);
-        remainingT *= (1.f - volumeOpacity);
 
         depth = volumeDepth;
         objID = volObjID;
         instID = volInstID;
         primID = volObjID;
       }
+
+      accumulateValue(outputOpacity, volumeOpacity, outputOpacity);
+      remainingT *= trackVolumeT ? volumeT : 1.f - volumeOpacity;
 
       // An analytic area-light proxy: an opaque emitter with no Material, so
       // it must never reach materialInitShading. Deposit its radiance, cover
@@ -236,7 +245,7 @@ VISRTX_DEVICE void renderPixel(FrameGPUData &frameData, ScreenSample ss)
         ray.t.lower = surfaceHit.t + surfaceHit.epsilon;
       }
 
-      if (isVeryFirstRay) {
+      if (recordIds) {
         setPixelIds(frameData.fb, ss.pixel, depth, primID, objID, instID);
       }
 

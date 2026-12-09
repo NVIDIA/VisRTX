@@ -169,6 +169,18 @@ VISRTX_DEVICE bool SurfaceHit::isLightProxy() const
   return lightProxyIndex != ~0u;
 }
 
+// Per-segment field callable inputs and outputs.
+struct VolumeMarch
+{
+  float opacity;
+  float invSamplingRate;
+  vec3 *albedo{nullptr};
+  vec3 *normal{nullptr};
+  // In/out throughput on HDR volume-source paths. Coverage can round to one
+  // while a bright source still contributes appreciable radiance.
+  float *transmittance{nullptr};
+};
+
 struct VolumeHit
 {
   const VolumeGPUData *volume{nullptr};

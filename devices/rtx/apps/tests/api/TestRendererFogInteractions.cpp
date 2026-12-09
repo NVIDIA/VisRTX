@@ -619,7 +619,7 @@ bool expectQuality(const char *label,
   // A Bernoulli camera survival/coverage decision has range <= sampleRange.
   // Hoeffding, two-sided failure probability 1e-9 per assertion, gives the
   // per-pixel and per-origin-group bounds independently of measured error.
-  // Each group has 120 pixels * samples. Paired volume-lighting estimates
+  // Each group has 120 pixels * samples. Paired TF appearance contributions
   // cancel when testing the added surface term, so only survival is random.
   // All nonzero-range assertions retain 4096 spp. Zero-opacity primary proxies
   // are deterministic and use 1 spp with the same original numeric criterion.
@@ -753,51 +753,40 @@ int testQualityProxyCoverage(Scene &scene)
   return failures;
 }
 
-int testQualityVolume(Scene &scene, bool scattering)
+int testQualityVolume(Scene &scene, bool colored)
 {
-  logCase(
-      std::string("quality/volume/scattering=") + std::to_string(scattering));
+  logCase(std::string("quality/volume/colored=") + std::to_string(colored));
   const auto d = scene.d;
   configureObliqueRayBuffer(scene);
   anari::setParameter(
-      d, scene.renderer, "ambientRadiance", scattering ? 1.f : 0.f);
-  auto volume =
-      slab(d, 2.f, scattering ? Vec3{0.4f, 0.3f, 0.2f} : Vec3{}, 20.f);
+      d, scene.renderer, "ambientRadiance", colored ? 1.f : 0.f);
+  const Vec3 color = colored ? Vec3{0.4f, 0.3f, 0.2f} : Vec3{};
+  auto volume = slab(d, 2.f, color, 20.f);
   const ObjectOwner volumeOwner(d, volume);
   scene.attach({}, {}, volume);
   scene.fog("none");
-  const std::string medium = scattering ? "scattering" : "absorbing";
+  const std::string medium = colored ? "colored" : "absorbing";
   caseLabel(scene, medium + "/volume-only", "baseline");
   const auto only = scene.render(QUALITY_SAMPLES);
   // sigma_t = -log(1-opacity)/unitDistance = log(2). The oblique rays
   // cross a two-unit slab with cos(theta)=4/5: P(no collision)=2^(-2.5).
   const double survival = std::pow(2., -2.5);
   auto expected = only.color;
-  double volumeRadiance = 0.;
   bool metadata = true;
   for (unsigned p = 0; p < PIXELS; ++p) {
     if (isMiss(p)) {
       expected[p] = BACKDROP;
       continue;
     }
-    volumeRadiance += (only.color[p][0] - survival * BACKDROP[0]) / 240.;
     metadata &= only.object[p] == 77u && only.primitive[p] == 77u
         && std::isfinite(only.depth[p]) && only.depth[p] > 0.f;
     for (unsigned c = 0; c < 3; ++c)
-      if (!scattering)
-        expected[p][c] = survival * BACKDROP[c];
+      expected[p][c] = (1. - survival) * color[c] + survival * BACKDROP[c];
     expected[p][3] = 1. - survival * (1. - BACKDROP[3]);
   }
   int failures =
       !expectQuality("volume-only Beer survival", only, expected, 1.);
   failures += !check(metadata, scene, "volume first-collision metadata");
-  if (scattering)
-    failures += !check(
-        volumeRadiance > 0.01, scene, "nonzero scattered volume radiance");
-  printf("quality volume-only scattering=%d: excess red=%g survival=%g\n",
-      int(scattering),
-      volumeRadiance,
-      survival);
   for (const auto &setting : QUALITY_CASES) {
     if (!setting.full)
       continue;
@@ -809,15 +798,11 @@ int testQualityVolume(Scene &scene, bool scattering)
     failures += !sameAuxiliary(only, active, scene.subtype);
   }
 
-  // Absorbing media isolate the transmitted emitter against a fully
-  // independent radiance reference. Scattering media instead use a black
-  // receiver: its unfogged radiance is zero, and volume lighting cancels in
-  // paired images. Only the unscattered camera fraction gains survival * F * B.
-  // For a proxy of known radiance S the paired difference is survival * F *
-  // (B-S); its illumination of the volume still cancels. A later surface hit
-  // after a volume scatter must NOT inject its own fog color.
+  // A black TF isolates the transmitted emitter. For a colored TF over a
+  // black receiver or proxy of radiance S, the TF appearance term cancels in
+  // paired images. Only the transmitted fraction gains survival * F * (B-S).
   auto surface =
-      plane(d, 10.f, scattering ? Vec3{} : RADIANCE, 0.f, !scattering, 20.f);
+      plane(d, 10.f, colored ? Vec3{} : RADIANCE, 0.f, !colored, 20.f);
   const ObjectOwner surfaceOwner(d, surface);
   auto light = quadLight(d);
   const ObjectOwner lightOwner(d, light);
@@ -833,7 +818,7 @@ int testQualityVolume(Scene &scene, bool scattering)
         volume);
     scene.fog("none");
     const auto baseline = scene.render(QUALITY_SAMPLES);
-    if (!scattering) {
+    if (!colored) {
       expected = baseline.color;
       for (unsigned p = 0; p < PIXELS; ++p)
         if (!isMiss(p))
@@ -848,7 +833,7 @@ int testQualityVolume(Scene &scene, bool scattering)
           1.);
     }
     for (const auto &setting : QUALITY_CASES) {
-      if (setting.representativeOnly && (scattering || proxy))
+      if (setting.representativeOnly && (colored || proxy))
         continue;
       caseLabel(scene, path, setting.name);
       qualityFog(scene, setting.radial, setting.background, setting.full);
@@ -860,15 +845,15 @@ int testQualityVolume(Scene &scene, bool scattering)
           continue;
         const double f = qualityFraction(p, 10.f, setting.radial, setting.full);
         for (unsigned c = 0; c < 3; ++c)
-          expected[p][c] = scattering
+          expected[p][c] = colored
               ? baseline.color[p][c]
                   + survival * f * (target[c] - (proxy ? RADIANCE[c] : 0.f))
               : survival * ((1. - f) * RADIANCE[c] + f * target[c]);
       }
-      failures += !expectQuality(scattering
-              ? (proxy ? "proxy with scattering" : "surface after scattering")
-              : proxy ? "proxy behind absorbing volume"
-                      : "surface behind absorbing volume",
+      failures += !expectQuality(colored ? (proxy ? "proxy behind colored TF"
+                                                  : "surface behind colored TF")
+              : proxy                    ? "proxy behind absorbing volume"
+                                         : "surface behind absorbing volume",
           image,
           expected,
           1.);

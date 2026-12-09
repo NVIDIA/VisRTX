@@ -620,11 +620,11 @@ int testIndirectVolume(anari::Device d)
   int failures = 0;
   if (!(indirect > 0.01)) {
     fprintf(
-        stderr, "refracted volume fixture lacks scattered indirect radiance\n");
+        stderr, "refracted volume fixture lacks indirect TF appearance\n");
     ++failures;
   }
   // Analytic affine reference of the complete paired shaded result, including
-  // volume NEE and subsequent scattering/RR. Only camera-surface distance is
+  // TF appearance seen through refraction. Only camera-surface distance is
   // used, never a sampled volume position. Existing backdrop compositing is
   // not surface radiance; leave that term unchanged even through refraction.
   const auto paired = scene.pairedBaseline(failures);
