@@ -18,6 +18,7 @@ void Principled::commitParameters()
     deviceState()->objectUpdates.lastVolumeBLASChange = helium::newTimeStamp();
   m_densityField = field;
   m_density = getParam<float>("density", 1.f);
+  m_anisotropy = getParam<float>("anisotropy", 0.f);
   m_scattering = getParam<vec3>("scattering", vec3(1.f));
 }
 
@@ -77,7 +78,7 @@ VolumeGPUData Principled::gpuData() const
   data.field = m_densityField->index();
   data.bounds = m_densityField->bounds();
   data.stepSize = m_densityField->stepSize();
-  data.data.principled = {m_scattering, m_density, m_globalDensityMax};
+  data.data.principled = {m_scattering, m_density, m_globalDensityMax, m_anisotropy};
   return data;
 }
 

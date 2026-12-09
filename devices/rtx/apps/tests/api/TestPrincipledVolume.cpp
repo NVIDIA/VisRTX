@@ -57,8 +57,16 @@ int testDiscovery(anari::Device d)
       ANARI_FLOAT32_VEC3,
       "default",
       ANARI_FLOAT32_VEC3));
-  const bool ok = visrtx::getObjectExtensions(d, ANARI_DEVICE, nullptr)
-                      .VISRTX_VOLUME_PRINCIPLED
+  const auto *g = static_cast<const float *>(anariGetParameterInfo(d,
+      ANARI_VOLUME,
+      "principled",
+      "anisotropy",
+      ANARI_FLOAT32,
+      "default",
+      ANARI_FLOAT32));
+  const bool ok = g && *g == 0.f
+      && visrtx::getObjectExtensions(d, ANARI_DEVICE, nullptr)
+             .VISRTX_VOLUME_PRINCIPLED
       && visrtx::getObjectExtensions(d, ANARI_VOLUME, "principled")
              .VISRTX_VOLUME_PRINCIPLED
       && !visrtx::getObjectExtensions(d, ANARI_VOLUME, "transferFunction1D")
@@ -233,6 +241,45 @@ int testTransport(anari::Device d)
   return failures;
 }
 
+void bias(Scene &s, float g)
+{
+  anari::setParameter(s.d, s.volume, "anisotropy", g);
+  anari::commitParameters(s.d, s.volume);
+}
+
+int testDirectPhase(anari::Device d, const char *renderer)
+{
+  Scene s(d, renderer, {64, 64}, "principled");
+  anari::setParameter(d, s.renderer, "maxRayDepth", 1);
+  anari::setParameter(d, s.renderer, "ambientRadiance", 0.f);
+  anari::setParameter(d, s.renderer, "pixelSamples", 64);
+  anari::commitParameters(d, s.renderer);
+  anari::setParameter(d, s.volume, "density", .5f);
+  bias(s, .5f);
+  auto light = anari::newObject<anari::Light>(d, "directional");
+  const ObjectOwner owner(d, light);
+  anari::setParameter(d, light, "irradiance", 12.566371f);
+  anari::setParameter(d, light, "direction", Vec3{0, 0, -1});
+  anari::commitParameters(d, light);
+  anari::setParameterArray1D(d, s.world, "light", &light, 1);
+  anari::commitParameters(d, s.world);
+  // Optical thickness one. Backlit: T_camera*T_shadow = exp(-1)
+  // everywhere; 4*pi*HG(.5,1) = 6. Frontlit: integrate exp(-2*x).
+  auto slab = [&](const char *label, float L) {
+    return check(s, label, {L, L, L, .632121f});
+  };
+  int failures = slab("forward HG", 2.207277f);
+  bias(s, 0.f);
+  failures += slab("isotropic", .367879f);
+  bias(s, 1.5f);
+  failures += slab("invalid bias keeps isotropic medium", .367879f);
+  bias(s, .5f);
+  anari::setParameter(d, light, "direction", Vec3{0, 0, 1});
+  anari::commitParameters(d, light);
+  failures += slab("backward HG", .096074f);
+  return failures;
+}
+
 int testContinuation(anari::Device d)
 {
   Scene s(d, "quality", {64, 64}, "principled");
@@ -253,15 +300,23 @@ int testContinuation(anari::Device d)
   anari::setParameterArray1D(d, s.world, "instance", instances.data(), 2);
   anari::commitParameters(d, s.world);
   // No lights. Only a backwards continuation can reach the red TF slab.
-  const auto image = s.render();
-  double red = 0.;
-  for (auto p : image.color) {
-    if (p[1] != 0 || p[2] != 0)
-      return 1;
-    red += p[0] / image.color.size();
-  }
-  printf("isotropic continuation to rear TF slab: red=%g\n", red);
-  return !(red > .04 && red < .45);
+  auto red = [&](float g) {
+    bias(s, g);
+    const auto image = s.render();
+    double mean = 0.;
+    for (auto p : image.color) {
+      if (p[1] != 0 || p[2] != 0)
+        return -1.;
+      mean += p[0] / image.color.size();
+    }
+    return mean;
+  };
+  const double iso = red(0.f), forward = red(.65f), backScatter = red(-.65f);
+  printf("continuation to rear TF slab: forward=%g iso=%g backward=%g\n",
+      forward,
+      iso,
+      backScatter);
+  return !(forward > 0. && iso > 2. * forward && backScatter > 2. * iso);
 }
 
 int testPreview(anari::Device d)
@@ -282,6 +337,7 @@ int main()
   const visrtx::fogtest::ObjectOwner deviceOwner(d, d);
   int failures = testDiscovery(d);
   failures += testTransport(d);
+  failures += testDirectPhase(d, "quality");
   failures += testContinuation(d);
   failures += testPreview(d);
   return failures ? 1 : 0;

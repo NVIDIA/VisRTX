@@ -47,6 +47,7 @@
 #include "gpu/sampleOrdinal.h"
 #include "gpu/shadingState.h"
 #include "gpu/volumeIntegration.h"
+#include "gpu/volumePhase.h"
 
 #include <limits>
 
@@ -59,7 +60,6 @@ constexpr float ATTENUATION_EPSILON = std::numeric_limits<float>::epsilon();
 constexpr float SHADOW_SKIP_EPSILON = 1.0e-5f;
 constexpr int RUSSIAN_ROULETTE_START_DEPTH = 3;
 
-constexpr float INV_4PI = 1.0f / (4.0f * kPi);
 constexpr int RUSSIAN_ROULETTE_START_DEPTH_VOLUME = 1;
 
 DECLARE_FRAME_DATA(frameData)
@@ -715,8 +715,10 @@ VISRTX_GLOBAL void __raygen__()
           // pick targets.
           if (lightSample.pdf > 0.0f && lightSample.dist > 0.0f) {
             const vec3 toLight = normalize(lightSample.dir);
+            const float phase =
+                evaluatePhase(volumeSample.anisotropy, dot(ray.dir, toLight));
             const vec3 directLight = volumeSample.albedo * lightSample.radiance
-                * INV_4PI / lightSample.pdf;
+                * phase / lightSample.pdf;
             const vec3 contribUpper = sampleContribution * directLight;
             const float maxContrib = glm::max(
                 contribUpper.x, glm::max(contribUpper.y, contribUpper.z));
@@ -747,7 +749,11 @@ VISRTX_GLOBAL void __raygen__()
                 /*maxSurvivalProb=*/0.5f))
           break;
 
-        const vec3 scatterDir = randomDir(ss.rs);
+        // Sample the same reciprocal HG lobe as NEE: phase/pdf = 1.
+        const float u = pcg_uniform(&ss.rs);
+        const vec3 scatterDir = samplePhase(
+            volumeSample.anisotropy, ray.dir, vec2(u, pcg_uniform(&ss.rs)))
+                                    .direction;
         // No originating surface to exclude. Even if the collision rounds
         // to a boundary, this is a new flight, not a retry of the previous
         // intersection: the volume walk clips empty intervals and this real
