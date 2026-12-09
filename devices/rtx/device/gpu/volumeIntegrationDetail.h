@@ -241,6 +241,54 @@ VISRTX_DEVICE float marchOpticalDepth(
   return exponent > 0.f ? -log1pf(-s.opacity) * exponent : 0.f;
 }
 
+struct PrincipledMedium
+{
+  struct Sample
+  {
+    vec3 albedo;
+    float extinction;
+  };
+  const VolumeGPUData &volume;
+  const SpatialFieldGPUData &field;
+
+  VISRTX_DEVICE GridTraversal segments(const Ray &ray) const
+  {
+    const ivec3 dims = volume.data.principled.globalDensityMax >= 0.f
+        ? ivec3(1)
+        : field.grid.dims;
+    return GridTraversal(ray, dims, field.grid.objectBounds);
+  }
+  VISRTX_DEVICE vec2 extinctionBounds(size_t cell) const
+  {
+    const auto &p = volume.data.principled;
+    const float hi = p.globalDensityMax >= 0.f
+        ? p.globalDensityMax
+        : fmaxf(0.f, field.grid.valueRanges[cell].upper);
+    // A finite voxel range need not include vacuum from a nonfinite probe.
+    return vec2(0.f, hi * p.density);
+  }
+  VISRTX_DEVICE bool emptyCell(size_t cell) const
+  {
+    return extinctionBounds(cell).y == 0.f;
+  }
+  VISRTX_DEVICE bool classify(const vec3 &,
+      float density,
+      Sample &out) const
+  {
+    // Nonpositive and nonfinite native samples are vacuum, not a failed
+    // coefficient evaluation (which terminates the segment).
+    if (!isfinite(density) || density <= 0.f)
+      density = 0.f;
+    const auto &p = volume.data.principled;
+    out = {p.scattering, density * p.density};
+    return true;
+  }
+  VISRTX_DEVICE float stepOpacity(const Sample &s, float dt) const
+  {
+    return -expm1f(-s.extinction * dt);
+  }
+};
+
 VISRTX_DEVICE float sampleOpticalFlight(PCGState &rng)
 {
   // U <= 1 - 2^-24. Fast-math logf can undershoot the mathematical
@@ -622,6 +670,10 @@ template <typename F>
 VISRTX_DEVICE auto withMedium(
     const VolumeGPUData &v, const SpatialFieldGPUData &field, F evaluate)
 {
+  if (v.type == VolumeType::PRINCIPLED) {
+    PrincipledMedium medium{v, field};
+    return evaluate(medium);
+  }
   Tf1DMedium medium{v, field};
   return evaluate(medium);
 }

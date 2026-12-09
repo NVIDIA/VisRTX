@@ -15,10 +15,52 @@ VISRTX_DEVICE bool different(const vec3 &actual, const vec3 &expected)
   return !(glm::length(actual - expected) < 1e-6f);
 }
 
+// Controlled PCG words, including 42 words in a trailing ~1e-8 bin that
+// cannot be reached by a 24-bit float draw. Repeated CDF values at either
+// end have no power words; the separate uniform component covers them.
+VISRTX_DEVICE int checkMediumPowerDraws()
+{
+  constexpr double tick = 0x1p-32;
+  const double cdf[] = {0., .5 * tick, 1. - 42.25 * tick, 1., 1.};
+  const detail::MediumPowerDistribution power{cdf, 5};
+  int failures = power.sample(0) != 1 || power.sample(1) != 2
+      || power.sample(uint32_t(-43)) != 2 || power.sample(uint32_t(-42)) != 3
+      || power.sample(UINT32_MAX) != 3;
+  const double masses[] = {0., tick, 1. - 43 * tick, 42 * tick, 0.};
+  for (size_t i = 0; i < 5; ++i)
+    failures += power.mass(i) != masses[i];
+  // Exercise the full conditional pick too. A short fixed PCG stream can
+  // reach the plateaus via the uniform branch, without waiting for a 1e-8
+  // event. Every returned joint mass must match its two components.
+  FrameGPUData fd{};
+  fd.world.numLightInstances = 5;
+  fd.world.lightPickCdf = cdf;
+  ScreenSample ss{};
+  ss.frameData = &fd;
+  pcg_init(&ss.rs, 42, 7);
+  for (int powered = 0; powered <= 1; ++powered) {
+    fd.world.totalLightPower = float(powered);
+    unsigned seen = 0;
+    for (int draw = 0; draw < 2048; ++draw) {
+      float mass;
+      const size_t i = pickMediumPhysicalLight(ss, mass);
+      if (i >= 5)
+        return 1;
+      seen |= 1u << i;
+      failures +=
+          mass != float(powered ? 1. / 80 + (15. / 16) * masses[i] : 1. / 5);
+    }
+    failures += seen != 31u;
+  }
+  if (failures)
+    printf("%d medium power-bin boundary/mass failures\n", failures);
+  return failures;
+}
+
 VISRTX_GLOBAL void checkLightDraws(
     int *failures, cudaTextureObject_t texture, const float *cdf)
 {
-  int f = 0;
+  int f = checkMediumPowerDraws();
   RandState rs;
   pcg_init(&rs, 42, 7);
   auto expected = rs;

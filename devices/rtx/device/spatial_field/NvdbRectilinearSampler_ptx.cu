@@ -49,7 +49,7 @@ using namespace visrtx;
       vec3 *normal)                                                           \
   {                                                                           \
     const auto &field = getSpatialFieldData(                                  \
-        *ss->frameData, hit->volume->data.tf1d.field);                                  \
+        *ss->frameData, hit->volume->field);                                  \
     SamplerStateBox<NvdbRectilinearSamplerState<ValueType>> stateBox;         \
     auto &samplerState = stateBox.state;                                      \
     initNvdbRectilinearSampler(samplerState, &field);                         \
@@ -66,7 +66,7 @@ using namespace visrtx;
       ScreenSample *ss, const VolumeHit *hit, vec3 *attenuation)              \
   {                                                                           \
     const auto &field = getSpatialFieldData(                                  \
-        *ss->frameData, hit->volume->data.tf1d.field);                                  \
+        *ss->frameData, hit->volume->field);                                  \
     SamplerStateBox<NvdbRectilinearSamplerState<ValueType>> stateBox;         \
     auto &samplerState = stateBox.state;                                      \
     initNvdbRectilinearSampler(samplerState, &field);                         \
@@ -80,7 +80,7 @@ using namespace visrtx;
       VolumeMarch *march)                                                     \
   {                                                                           \
     const auto &field = getSpatialFieldData(                                  \
-        *ss->frameData, hit->volume->data.tf1d.field);                                  \
+        *ss->frameData, hit->volume->field);                                  \
     SamplerStateBox<NvdbRectilinearSamplerState<ValueType>> stateBox;         \
     auto &samplerState = stateBox.state;                                      \
     initNvdbRectilinearSampler(samplerState, &field);                         \

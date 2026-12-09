@@ -115,7 +115,7 @@ VISRTX_CALLABLE float __direct_callable__sampleDistanceCustom(ScreenSample *ss,
     vec3 *normal)
 {
   const auto &field =
-      getSpatialFieldData(*ss->frameData, hit->volume->data.tf1d.field);
+      getSpatialFieldData(*ss->frameData, hit->volume->field);
   VolumeSamplingState samplerState;
   initSamplerState(samplerState, field);
 
@@ -132,7 +132,7 @@ VISRTX_CALLABLE void __direct_callable__ratioTrackTransmittanceCustom(
     ScreenSample *ss, const VolumeHit *hit, vec3 *attenuation)
 {
   const auto &field =
-      getSpatialFieldData(*ss->frameData, hit->volume->data.tf1d.field);
+      getSpatialFieldData(*ss->frameData, hit->volume->field);
   VolumeSamplingState samplerState;
   initSamplerState(samplerState, field);
 
@@ -145,7 +145,7 @@ VISRTX_CALLABLE float __direct_callable__rayMarchVolumeCustom(ScreenSample *ss,
     VolumeMarch *march)
 {
   const auto &field =
-      getSpatialFieldData(*ss->frameData, hit->volume->data.tf1d.field);
+      getSpatialFieldData(*ss->frameData, hit->volume->field);
   VolumeSamplingState samplerState;
   initSamplerState(samplerState, field);
 

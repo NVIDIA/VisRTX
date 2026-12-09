@@ -44,6 +44,10 @@ struct UniformGrid
 
   void computeValueRanges(const SpatialFieldGPUData &sfgd);
 
+  // Return a conservative positive-density upper bound. Local ranges are
+  // usable only when the baked cell partition matches object-space traversal.
+  bool densityBounds(float &maximum, bool &local);
+
   void cleanup();
   UniformGridData gpuData() const;
   // Compute both per-cell min and max opacity over the TF in one scan. Min is
@@ -61,6 +65,11 @@ struct UniformGrid
   ivec3 m_dims;
   ivec3 m_fieldDims;
   box3 m_objectBounds;
+
+ private:
+  enum class DensityRanges { Unavailable, Local, Global };
+  DensityRanges m_densityRanges{DensityRanges::Unavailable};
+  float m_densityMax{-1.f}; // lazily reduced once per field bake
 };
 
 } // namespace visrtx

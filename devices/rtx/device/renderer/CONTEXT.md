@@ -60,10 +60,11 @@ attribute, or a sampler.
 
 **Light Pick**:
 Choosing the one pick candidate — a light instance or the ambient term — a
-next-event-estimation (NEE) sample is drawn from, with probability
-proportional to Pick Power. The pick probability folds into the light
-sample's pdf, so multiple-importance-sampling (MIS) weights see the joint
-pdf on both estimator sides.
+next-event-estimation (NEE) sample is drawn from. Surface light picks use
+Pick Power. The pick probability folds into the light sample's pdf, so
+multiple-importance-sampling (MIS) weights see the joint pdf on both
+estimator sides. For a physical medium, the World-light proposal mixes a
+power pick with a uniform instance pick so no dim light is unreachable.
 
 **Pick Power**:
 A scalar estimate of a pick candidate's emitted power, used only to weight

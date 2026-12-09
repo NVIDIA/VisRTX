@@ -288,6 +288,18 @@ __global__ void evaluate(Result *out, unsigned count)
   detail::latticeRayMarchVolume(
       ss, hit, finiteField, field, emitterMarch, absorber);
   lost |= !(fabsf(emitterT - expf(-8.f)) <= 1.e-7f);
+  // One physical step: coverage legitimately rounds to one, but an HDR
+  // source behind it is not black (exp(20) * exp(-20) == 1).
+  volume.data.principled.globalDensityMax = 1.f;
+  volume.data.principled.density = 20.f;
+  volume.stepSize = 2.f;
+  field.grid.objectBounds = {vec3(-1, -1, 0), vec3(1, 1, 1)};
+  detail::PrincipledMedium slab{volume, field};
+  VolumeMarch thick{0.f, 1.f};
+  float thickT = 1.f;
+  thick.transmittance = &thickT;
+  detail::latticeRayMarchVolume(ss, hit, finiteField, field, thick, slab);
+  lost |= thick.opacity != 1.f || !(fabsf(expf(20.f) * thickT - 1.f) <= 1.e-5f);
   out[i] = {sampled < 1.f ? 1.f : 0.f,
       attenuation.x,
       march.opacity,

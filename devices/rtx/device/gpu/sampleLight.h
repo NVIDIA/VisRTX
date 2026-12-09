@@ -70,6 +70,7 @@ struct LightSample
   vec3 dir; // Unit direction vector from hit point to light sample
   float dist; // Distance from hit point to light sample
   float pdf; // Probability density function value for this sample
+  uint32_t emitterPrim{~0u}; // raw primitive index for a geometry-light sample
 };
 
 // Shadow rays toward a Geometry Light's sampled point must stop just short of
@@ -481,6 +482,7 @@ VISRTX_DEVICE LightSample sampleTriangleGeometryLight(const LightGPUData &ld,
       nWorld,
       -ls.dir,
       surfaceInstanceIndex);
+  ls.emitterPrim = primID;
   ls.pdf = geometryLightSolidAnglePdf(length(cross(e1o, e2o)),
       worldTriTwiceArea,
       ld.geometry.area,
@@ -543,6 +545,7 @@ VISRTX_DEVICE LightSample finishAreaLightSample(ScreenSample &ss,
   // Object-area element is 1 (orthonormal tangents); world element is
   // worldAreaScale. geometryLightSolidAnglePdf folds pick(1/totalArea) and the
   // area→solid-angle Jacobian identically to the triangle path.
+  ls.emitterPrim = primID;
   ls.pdf = geometryLightSolidAnglePdf(
       1.0f, worldAreaScale, ld.geometry.area, ls.dist, cosTheta);
   return ls;
@@ -808,6 +811,7 @@ VISRTX_DEVICE LightSample sampleHDRILight(
   return ls;
 }
 
+template <bool FullSupport = false>
 VISRTX_DEVICE LightSample sampleHDRILight(const LightGPUData &ld,
     const mat4 &xfm,
     RandState &rs,
@@ -823,11 +827,17 @@ VISRTX_DEVICE LightSample sampleHDRILight(const LightGPUData &ld,
   auto u = [&](uint32_t dim) {
     return useQmc ? owenSobol(sampleIndex, dim, pixelSeed) : pcg_uniform(&rs);
   };
-  const float rowU = u(kSobolDimCdfY);
-  auto y = inverseSampleCDF(ld.hdri.marginalCDF, ld.hdri.size.y, rowU);
-  const float columnU = u(kSobolDimCdfX);
-  auto x = inverseSampleCDF(
-      ld.hdri.conditionalCDF + y * ld.hdri.size.x, ld.hdri.size.x, columnU);
+  // A medium has no complementary BSDF/env sample. Filtered radiance can
+  // be positive inside a black (zero-mass) texel, so mix uniform UV cells
+  // into its one light sample. Other callers retain their existing sampler.
+  constexpr float uniformFraction = .125f;
+  const bool uniform = FullSupport && pcg_uniform(&rs) < uniformFraction;
+  auto cell = [&](const float *cdf, int n, float v) {
+    return uniform ? glm::min(int(v * n), n - 1) : inverseSampleCDF(cdf, n, v);
+  };
+  const auto y = cell(ld.hdri.marginalCDF, ld.hdri.size.y, u(kSobolDimCdfY));
+  const auto *row = ld.hdri.conditionalCDF + y * ld.hdri.size.x;
+  const auto x = cell(row, ld.hdri.size.x, u(kSobolDimCdfX));
 
   auto xy = glm::uvec2(x, y);
 
@@ -847,19 +857,32 @@ VISRTX_DEVICE LightSample sampleHDRILight(const LightGPUData &ld,
   // uv.y ∈ [0,1] → θ ∈ [0,π], uv.x ∈ [0,1] → φ ∈ [0,2π]
   auto thetaPhi = kPi * glm::vec2(uv.y, 2.0f * (uv.x));
 
-  // pdf_ω = (L/totalL) · pdfWeight; the equirectangular sinθ jacobian is
-  // already folded into the CDF and pdfWeight, so do not re-multiply here.
-  auto radiance = sampleHDRI(ld, uv);
-  auto pdf = dot(radiance, {0.2126f, 0.7152f, 0.0722f}) * ld.hdri.pdfWeight;
+  const auto radiance = sampleHDRI(ld, uv);
 
   LightSample ls;
   // Transform spherical direction to world space
   // ld.hdri.xfm is orthogonal, so we can use right-hand multiplication
   // instead of explicitly transposing/inverting the matrix
   ls.dir = xfmVec(xfm, sphericalCoordsToDirection(thetaPhi) * ld.hdri.xfm);
-  ls.dist = 1e20f; // Environment is effectively at infinity
   ls.radiance = radiance * ld.hdri.scale * ld.color;
-  ls.pdf = pdf;
+  if constexpr (FullSupport) {
+    const float py =
+        ld.hdri.marginalCDF[y] - (y ? ld.hdri.marginalCDF[y - 1] : 0.f);
+    const float px = row[x] - (x ? row[x - 1] : 0.f);
+    const float pdfUV = uniformFraction
+        + (1.f - uniformFraction) * px * py * float(ld.hdri.size.x)
+            * float(ld.hdri.size.y);
+    // UV -> local solid angle, then d -> normalize(A*d) in world space.
+    const float len = length(ls.dir);
+    const float jacobian =
+        kTwoPi * kPi * sinf(thetaPhi.x) * fabsf(glm::determinant(mat3(xfm)));
+    ls.pdf = jacobian > 0.f ? pdfUV * len * len * len / jacobian : 0.f;
+    ls.dist = std::numeric_limits<float>::infinity();
+  } else {
+    // Preserve the existing surface sampling/MIS convention.
+    ls.dist = 1e20f;
+    ls.pdf = dot(radiance, {0.2126f, 0.7152f, 0.0722f}) * ld.hdri.pdfWeight;
+  }
 
   return ls;
 }
@@ -906,6 +929,119 @@ VISRTX_DEVICE LightSample sampleLight(ScreenSample &ss,
   }
 
   return {};
+}
+
+// Historical surface pick: keep its contract with surface NEE/MIS.
+static VISRTX_DEVICE size_t pickSurfacePhysicalLight(
+    ScreenSample &ss, float &mass)
+{
+  const auto &world = ss.frameData->world;
+  const size_t n = world.numLightInstances;
+  const float u = pcg_uniform(&ss.rs);
+  if (world.totalLightPower > 0.f) {
+    const size_t i = glm::min(
+        size_t(detail::inverseSampleCDF(world.lightPickCdf, int(n), u)), n - 1);
+    mass = world.lightPickDelta[i];
+    return i;
+  }
+  mass = 1.f / float(n);
+  return glm::min(size_t(u * float(n)), n - 1);
+}
+
+// The power branch selects the first CDF end strictly above a raw PCG word
+// scaled by 2^-32. Thus ceil(F*2^32) words fall below F. Count those words,
+// not the heuristic power: a CDF plateau or a sub-grid bin can have zero
+// power-branch probability despite positive emitted radiance.
+namespace detail {
+struct MediumPowerDistribution
+{
+  const double *cdf;
+  size_t count;
+  static constexpr double words = 0x1p32;
+
+  VISRTX_DEVICE size_t sample(uint32_t word) const
+  {
+    // The final bin ends at one regardless of roundoff in the host CDF.
+    return cub::UpperBound(cdf, count - 1, double(word) / words);
+  }
+
+  VISRTX_DEVICE double mass(size_t i) const
+  {
+    const double lo = i ? ceil(fmin(1., cdf[i - 1]) * words) : 0.;
+    const double hi = i + 1 < count ? ceil(fmin(1., cdf[i]) * words) : words;
+    return (hi - lo) / words;
+  }
+};
+} // namespace detail
+
+static VISRTX_DEVICE size_t pickMediumPhysicalLight(
+    ScreenSample &ss, float &mass)
+{
+  const auto &world = ss.frameData->world;
+  const size_t n = world.numLightInstances;
+  if (n == 1 || !(world.totalLightPower > 0.f)) {
+    mass = float(1. / double(n));
+    return pcg_uniform_index(&ss.rs, n);
+  }
+  constexpr float uniformFraction = 1.f / 16.f;
+  const detail::MediumPowerDistribution power{world.lightPickCdf, n};
+  const size_t i = pcg_uniform(&ss.rs) < uniformFraction
+      ? pcg_uniform_index(&ss.rs, n)
+      : power.sample(detail::pcg_advance(&ss.rs));
+  mass = float(
+      uniformFraction / double(n) + (1. - uniformFraction) * power.mass(i));
+  return i;
+}
+
+VISRTX_DEVICE bool hasMediumAmbient(const RendererGPUData &renderer)
+{
+  return renderer.ambientIntensity > 0.f
+      && glm::any(glm::greaterThan(renderer.ambientColor, vec3(0.f)));
+}
+
+VISRTX_DEVICE bool hasMediumIncidentLight(const FrameGPUData &fd)
+{
+  return fd.world.numLightInstances || hasMediumAmbient(fd.renderer);
+}
+
+struct MediumLightSample
+{
+  LightSample light;
+  const InstanceLightGPUData *source; // null for ambient from infinity
+};
+
+// Medium continuation does not provide a complementary environment sample.
+// Pick ambient or the physical-light distribution, with the full joint PDF.
+// No surface normal, cosine factor or scene-light registration for ambient.
+VISRTX_DEVICE MediumLightSample sampleMediumLight(
+    ScreenSample &ss, const vec3 &origin)
+{
+  const auto &fd = *ss.frameData;
+  const bool physical = fd.world.numLightInstances != 0;
+  const bool ambient = hasMediumAmbient(fd.renderer);
+  const float familyMass = ambient && physical ? .5f : 1.f;
+  if (ambient && (!physical || pcg_uniform(&ss.rs) < familyMass)) {
+    const LightSample ls{
+        fd.renderer.ambientColor * fd.renderer.ambientIntensity,
+        randomDir(ss.rs),
+        std::numeric_limits<float>::infinity(),
+        familyMass * (.25f * kInvPi)};
+    return {ls, nullptr};
+  }
+  if (!physical)
+    return {};
+  float mass;
+  const auto &light = fd.world.lightInstances[pickMediumPhysicalLight(ss, mass)];
+  const auto &ld = fd.registry.lights[light.lightIndex];
+  auto ls = ld.type == LightType::HDRI
+      ? detail::sampleHDRILight<true>(ld, light.xfm, ss.rs)
+      : sampleLight(ss,
+            origin,
+            light.lightIndex,
+            light.xfm,
+            light.surfaceInstanceIndex);
+  ls.pdf *= mass * familyMass;
+  return {ls, &light};
 }
 
 } // namespace visrtx

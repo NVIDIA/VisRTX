@@ -59,6 +59,9 @@ constexpr float ATTENUATION_EPSILON = std::numeric_limits<float>::epsilon();
 constexpr float SHADOW_SKIP_EPSILON = 1.0e-5f;
 constexpr int RUSSIAN_ROULETTE_START_DEPTH = 3;
 
+constexpr float INV_4PI = 1.0f / (4.0f * kPi);
+constexpr int RUSSIAN_ROULETTE_START_DEPTH_VOLUME = 1;
+
 DECLARE_FRAME_DATA(frameData)
 
 struct SampleDetails
@@ -212,8 +215,10 @@ VISRTX_DEVICE float envHemiPdf(
 // without changing bsdfPdf, and the NEE this density competes against was
 // drawn from the scattering vertex, so distance and cosine must be measured
 // from there or the two MIS weights stop summing to 1.
-VISRTX_DEVICE float geometryLightHitPdf(
-    const FrameGPUData &frameData, const SurfaceHit &hit, const vec3 &origin)
+VISRTX_DEVICE float geometryLightHitPdf(const FrameGPUData &frameData,
+    const SurfaceHit &hit,
+    const vec3 &origin,
+    bool includeSurfacePick)
 {
   // Only a sampleable-emissive area-samplable surface is a Geometry Light. The
   // type guard is load-bearing: GeometryGPUData is a union, so reading `.tri`/
@@ -293,6 +298,13 @@ VISRTX_DEVICE float geometryLightHitPdf(
         1.0f, worldAreaScale, totalArea, dist, cosTheta);
   }
 
+  // Phase continuations do not MIS-weight emission. They ask only whether
+  // medium NEE owns this hit: its conditional shape must have support, but
+  // the medium light pick covers *every* instance, independent of surface
+  // Pick Power. Don't let an underflowed surface mass duplicate the deposit.
+  if (!includeSurfacePick)
+    return solidAnglePdf;
+
   const float totalPower =
       frameData.world.totalLightPower + ambientPickPower(frameData);
   if (totalPower <= 0.0f)
@@ -332,8 +344,10 @@ VISRTX_DEVICE float geometryLightHitPdf(
 // solid-angle term is the shared leaf sampleRectLight calls, and the pick
 // probability is instancePickProbability over the same lightPickDelta and power
 // totals, indexed by the light instance the proxy stands for.
-VISRTX_DEVICE float lightProxyHitPdf(
-    const FrameGPUData &frameData, const SurfaceHit &hit, const vec3 &origin)
+VISRTX_DEVICE float lightProxyHitPdf(const FrameGPUData &frameData,
+    const SurfaceHit &hit,
+    const vec3 &origin,
+    bool includeSurfacePick)
 {
   const auto &world = frameData.world;
   const auto &proxy = world.lightProxies[hit.lightProxyIndex];
@@ -358,6 +372,8 @@ VISRTX_DEVICE float lightProxyHitPdf(
 
   if (!(solidAnglePdf > 0.0f))
     return 0.0f;
+  if (!includeSurfacePick)
+    return solidAnglePdf; // full-support medium pick, as for Geometry Lights
 
   // Same ambient-inclusive partition the pick uses; without the ambient term
   // the pick probabilities would not sum to 1 and the two sides would disagree
@@ -378,9 +394,8 @@ VISRTX_DEVICE float lightProxyHitPdf(
 }
 
 // One Light Pick: which candidate (a light instance or the ambient term) was
-// drawn, and its discrete pick probability folded into the returned pdf. Shared
-// by the surface and volume samplers, which differ only in how they turn the
-// ambient stratum into a direction.
+// drawn, and its discrete pick probability folded into the returned pdf. Used
+// for surface shading only.
 struct PickedCandidate
 {
   bool valid; // false when there are no candidates at all
@@ -519,10 +534,22 @@ VISRTX_GLOBAL void __closesthit__shadow() {}
 
 VISRTX_GLOBAL void __anyhit__shadow()
 {
-  auto &attenuation = ray::rayData<vec3>();
-
   if (ray::isIntersectingSurfaces()) {
     ray::cullCutPlane();
+    auto &shadow = ray::rayData<SurfaceShadow>();
+    auto &attenuation = shadow.transmittance;
+    // Only the picked primitive at this placement is not a blocker. A
+    // triangle has one intersection; sphere/frustum samplers reject their
+    // back side. Other primitives, even on the emitter, still occlude.
+    if (shadow.target && shadow.targetPrim == ray::primID()
+        && shadow.target->surfaceInstanceIndex
+            == DeviceObjectIndex(ray::instID())
+        && frameData.world.surfaceInstances[ray::instID()]
+                .surfaces[ray::objID()]
+            == shadow.target->emitterSurface) {
+      optixIgnoreIntersection();
+      return;
+    }
     SurfaceHit hit;
     ray::populateSurfaceHit(hit);
 
@@ -548,11 +575,14 @@ VISRTX_GLOBAL void __anyhit__shadow()
     VolumeHit hit;
     ray::populateVolumeHit(hit);
 
+    auto &attenuation = ray::rayData<vec3>();
     // Unbiased ratio-tracking transmittance over this volume segment.
     // Scalar σ_t (TF is monochrome) broadcast to vec3 in the callee.
-    ratioTrackTransmittanceVolume(ray::screenSample(), hit, attenuation);
+    auto &ss = ray::screenSample();
+    ratioTrackTransmittanceVolume(ss, hit, attenuation);
 
-    if (glm::all(glm::lessThanEqual(attenuation, vec3(ATTENUATION_EPSILON))))
+    if (glm::all(glm::lessThanEqual(attenuation,
+            vec3(ss.preserveVolumeTransmittance ? 0.f : ATTENUATION_EPSILON))))
       optixTerminateRay();
     else
       optixIgnoreIntersection();
@@ -647,7 +677,7 @@ VISRTX_GLOBAL void __raygen__()
       auto volumeSample = sampleDistanceAllVolumes(
           ss, volumeRay, RayType::PRIMARY, isFirstBounce);
 
-      if (volumeSample.event == VolumeEvent::TfAppearance) {
+      if (volumeSample.event != VolumeEvent::None) {
         accumulateValue(sample.opacity, 1.0f, sample.opacity);
 
         // A real event owns first-hit metadata even if it contributes no RGB.
@@ -668,9 +698,70 @@ VISRTX_GLOBAL void __raygen__()
 
         // Acceptance already accounts for opacity. TF color is the source at
         // this event, not a scattering albedo or a direct-light candidate.
-        sample.color += applyFogVisibility(
-            sampleContribution * volumeSample.albedo, appearanceWeight);
-        break;
+        if (volumeSample.event == VolumeEvent::Appearance) {
+          sample.color += applyFogVisibility(
+              sampleContribution * volumeSample.albedo, appearanceWeight);
+          break;
+        }
+
+        const vec3 scatterPos = ray.org + ray.dir * volumeSample.depth;
+
+        {
+          const auto [lightSample, source] = sampleMediumLight(ss, scatterPos);
+          // Gate on a positive pdf, NOT a fixed epsilon: a dim light's pick
+          // probability can make the joint pdf legitimately tiny, and dividing
+          // by it stays unbiased. An epsilon floor would drop those samples and
+          // render the dim light black — the very bright+dim case the power
+          // pick targets.
+          if (lightSample.pdf > 0.0f && lightSample.dist > 0.0f) {
+            const vec3 toLight = normalize(lightSample.dir);
+            const vec3 directLight = volumeSample.albedo * lightSample.radiance
+                * INV_4PI / lightSample.pdf;
+            const vec3 contribUpper = sampleContribution * directLight;
+            const float maxContrib = glm::max(
+                contribUpper.x, glm::max(contribUpper.y, contribUpper.z));
+            // The uniform part of the medium pick makes a dim light more
+            // frequent with a smaller weight. Keep that energy in a linear
+            // framebuffer.
+            if (maxContrib > 0.f) {
+              // A collision is not a surface. Both traversables see the
+              // physical segment; only the sampled geometry endpoint is
+              // excluded, by identity in the surface any-hit program.
+              const Ray shadowRay{scatterPos, toLight, {0.f, lightSample.dist}};
+              const auto attenuation = surfaceShadowTransmittance(
+                  ss, shadowRay, source, lightSample.emitterPrim)
+                  * volumeShadowTransmittance(
+                      ss, shadowRay, /*preserveTransmittance=*/true);
+              sample.color += applyFogVisibility(
+                  contribUpper * attenuation, appearanceWeight);
+            }
+          }
+        }
+
+        sampleContribution *= volumeSample.albedo;
+        if (shouldTerminatePath(ss,
+                bounceDepth,
+                sampleContribution,
+                true,
+                RUSSIAN_ROULETTE_START_DEPTH_VOLUME,
+                /*maxSurvivalProb=*/0.5f))
+          break;
+
+        const vec3 scatterDir = randomDir(ss.rs);
+        // No originating surface to exclude. Even if the collision rounds
+        // to a boundary, this is a new flight, not a retry of the previous
+        // intersection: the volume walk clips empty intervals and this real
+        // event spends a bounce. Offsetting would discard real optical depth
+        // (or a surface) between the collision and the shifted origin.
+        ray = Ray{scatterPos, scatterDir};
+        lastScatterOrigin = ray.org;
+        // The volume NEE above already sampled the environment at this scatter
+        // point, so the continuation ray must not re-deposit it on a miss
+        // (bsdfPdf = 0 => w_bsdf = 0). Env MIS for volumes is left as-is.
+        bsdfPdf = 0.0f;
+        lastScatterWasSurface = false;
+        ++bounceDepth;
+        continue;
       }
 
       // An area light reached by a ray -- directly by the camera, or by a BSDF
@@ -693,8 +784,8 @@ VISRTX_GLOBAL void __raygen__()
         // twice.
         float wEmission = 1.0f;
         if (!isinf(bsdfPdf)) {
-          const float pNee =
-              lightProxyHitPdf(frameData, surfaceHit, lastScatterOrigin);
+          const float pNee = lightProxyHitPdf(
+              frameData, surfaceHit, lastScatterOrigin, lastScatterWasSurface);
           if (pNee > 0.0f)
             wEmission = bsdfPdf / (bsdfPdf + pNee);
         }
@@ -770,8 +861,8 @@ VISRTX_GLOBAL void __raygen__()
         // == 0).
         float wEmission = 1.0f;
         if (!isinf(bsdfPdf)) {
-          const float pNee =
-              geometryLightHitPdf(frameData, surfaceHit, lastScatterOrigin);
+          const float pNee = geometryLightHitPdf(
+              frameData, surfaceHit, lastScatterOrigin, lastScatterWasSurface);
           if (pNee > 0.0f)
             wEmission = bsdfPdf / (bsdfPdf + pNee);
         }
@@ -984,8 +1075,8 @@ VISRTX_GLOBAL void __raygen__()
         break;
       }
 
-      // Only a surface bounce reaches here; coverage pass-throughs continue
-      // earlier, and TF appearance and misses end the path.
+      // Volume scatters and coverage pass-throughs continue above; only a
+      // surface bounce reaches here.
       ++bounceDepth;
     }
 

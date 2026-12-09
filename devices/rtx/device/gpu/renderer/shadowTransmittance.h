@@ -35,33 +35,50 @@
 #include "gpu/renderer/common.h" // RayType
 
 // Shadow-ray transmittance for path tracers. Returns vec3 transmittance
-// (1 = unblocked, 0 = blocked); composes multiplicatively. Payload is vec3
-// init vec3(1.0f); pair with the vec3 __anyhit__shadow program.
+// (1 = unblocked, 0 = blocked); composes multiplicatively. Pair with
+// SurfaceShadow (surface) and vec3 (volume) any-hit programs.
 //
 // Opacity-over renderers use raygen_helpers.h's float variants instead — the
 // conventions are not interchangeable without swapping anyhit programs.
 
 namespace visrtx {
 
-VISRTX_DEVICE vec3 surfaceShadowTransmittance(ScreenSample &ss, const Ray &r)
+struct SurfaceShadow
 {
-  vec3 transmittance = vec3(1.0f);
-  intersectSurface(ss,
-      r,
-      RayType::SHADOW,
-      &transmittance,
-      OPTIX_RAY_FLAG_DISABLE_CLOSESTHIT);
-  return transmittance;
+  vec3 transmittance{1.f};
+  const InstanceLightGPUData *target;
+  uint32_t targetPrim;
+};
+
+VISRTX_DEVICE vec3 surfaceShadowTransmittance(ScreenSample &ss,
+    const Ray &r,
+    const InstanceLightGPUData *target = nullptr,
+    uint32_t targetPrim = ~0u)
+{
+  SurfaceShadow shadow{vec3(1.f), target, targetPrim};
+  intersectSurface(
+      ss, r, RayType::SHADOW, &shadow, OPTIX_RAY_FLAG_DISABLE_CLOSESTHIT);
+  return shadow.transmittance;
 }
 
-VISRTX_DEVICE vec3 volumeShadowTransmittance(ScreenSample &ss, const Ray &r)
+template <typename Payload>
+VISRTX_DEVICE void traceVolumeShadow(ScreenSample &ss,
+    const Ray &r,
+    Payload &payload,
+    bool preserveTransmittance)
+{
+  const bool previous = ss.preserveVolumeTransmittance;
+  ss.preserveVolumeTransmittance = preserveTransmittance;
+  intersectVolume(
+      ss, r, RayType::SHADOW, &payload, OPTIX_RAY_FLAG_DISABLE_CLOSESTHIT);
+  ss.preserveVolumeTransmittance = previous;
+}
+
+VISRTX_DEVICE vec3 volumeShadowTransmittance(
+    ScreenSample &ss, const Ray &r, bool preserveTransmittance = false)
 {
   vec3 transmittance = vec3(1.0f);
-  intersectVolume(ss,
-      r,
-      RayType::SHADOW,
-      &transmittance,
-      OPTIX_RAY_FLAG_DISABLE_CLOSESTHIT);
+  traceVolumeShadow(ss, r, transmittance, preserveTransmittance);
   return transmittance;
 }
 

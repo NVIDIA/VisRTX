@@ -59,6 +59,7 @@ struct VisRTXExtensions
   int VISRTX_LIGHT_QUAD_SHAPING;
   int VISRTX_LIGHT_QUAD_FOCUS;
   int VISRTX_LIGHT_QUAD_TEXTURE;
+  int VISRTX_VOLUME_PRINCIPLED;
 };
 
 int visrtxGetInstanceExtensions(
@@ -94,8 +95,8 @@ inline int visrtxGetObjectExtensions(VisRTXExtensions *extensions,
     ANARIDataType objectType,
     const char *objectSubtype)
 {
-  // Retain device-wide discovery for the legacy utility flags. Fog is scoped
-  // to the requested subtype; a device capability is not a renderer promise.
+  // Retain device-wide discovery for the legacy utility flags. Scope new
+  // capabilities to the requested subtype.
   const char *const *list = (const char *const *)anariGetObjectInfo(
       device, ANARI_DEVICE, NULL, "extension", ANARI_STRING_LIST);
   if (!list)
@@ -104,6 +105,8 @@ inline int visrtxGetObjectExtensions(VisRTXExtensions *extensions,
   if (objectType == ANARI_DEVICE)
     return 1;
 
+  extensions->VISRTX_VOLUME_PRINCIPLED &= objectType == ANARI_VOLUME
+      && objectSubtype && std::strcmp(objectSubtype, "principled") == 0;
   extensions->VISRTX_RENDERER_FOG = 0;
   if (objectType != ANARI_RENDERER || !objectSubtype)
     return 1;
@@ -163,6 +166,8 @@ inline void fillExtensionStruct(
       extensions->VISRTX_TRIANGLE_BACK_FACE_CULLING = 1;
     else if (feature == "ANARI_VISRTX_TRIANGLE_FACE_VARYING_ATTRIBUTES")
       extensions->VISRTX_TRIANGLE_FACE_VARYING_ATTRIBUTES = 1;
+    else if (feature == "ANARI_VISRTX_VOLUME_PRINCIPLED")
+      extensions->VISRTX_VOLUME_PRINCIPLED = 1;
     else if (feature == "ANARI_VISRTX_RENDERER_FOG")
       extensions->VISRTX_RENDERER_FOG = 1;
     else if (feature == "ANARI_VISRTX_MDL_SCENE_DATA")

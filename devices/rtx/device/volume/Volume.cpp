@@ -31,6 +31,7 @@
 
 #include "Volume.h"
 // specific types
+#include "Principled.h"
 #include "TransferFunction1D.h"
 #include "UnknownVolume.h"
 
@@ -89,6 +90,8 @@ Volume *Volume::createInstance(std::string_view subtype, DeviceGlobalState *d)
 {
   if (subtype == "transferFunction1D" || subtype == "scivis")
     return new TransferFunction1D(d);
+  else if (subtype == "principled")
+    return new Principled(d);
   else
     return new UnknownVolume(subtype, d);
 }

@@ -214,6 +214,7 @@ set(SOURCES
   utility/PPM.cpp
   utility/TaskExecutor.cpp
 
+  volume/Principled.cpp
   volume/TransferFunction1D.cpp
   volume/UnknownVolume.cpp
   volume/Volume.cpp

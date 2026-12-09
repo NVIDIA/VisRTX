@@ -605,7 +605,8 @@ void World::buildInstanceVolumeGPUData()
 
       const mat4 o2wMat4 = mat4(inst->xfm(t));
       const mat3x4 o2w = glm::transpose(mat4x3(o2wMat4));
-      const mat3x4 w2o = glm::transpose(mat4x3(glm::affineInverse(o2wMat4)));
+      const mat3x4 w2o =
+          glm::transpose(mat4x3(glm::affineInverse(glm::dmat4(o2wMat4))));
 
       InstanceVolumeGPUData g;
       g.objectToWorld = o2w;
@@ -757,13 +758,15 @@ bool World::buildInstanceLightGPUData()
 
     auto appendLight = [&](Light *light,
                            const mat4 &xfm,
-                           DeviceObjectIndex surfaceInstanceIndex) {
+                           DeviceObjectIndex surfaceInstanceIndex,
+                           DeviceObjectIndex emitterSurface = -1) {
       // Pick Power is NOT computed here: it needs the scene radius, which the
       // TLAS this array feeds has not produced yet. buildLightPickCdf() fills
       // it in once the bounds exist, reading the light back out of
       // m_lightInstanceObjects.
       m_lightInstanceObjects[lightIndex] = light;
-      lights[lightIndex++] = {light->index(), xfm, surfaceInstanceIndex};
+      lights[lightIndex++] = {
+          light->index(), xfm, surfaceInstanceIndex, emitterSurface};
     };
 
     for (size_t t = 0; t < inst->numTransforms(); t++) {
@@ -790,11 +793,11 @@ bool World::buildInstanceLightGPUData()
       // carrying their surface-instance index for instance-attribute emission.
       for (auto *surface : group->surfacesTriangle()) {
         if (auto *gl = surface->geometryLight())
-          appendLight(gl, xfm, triangleSI);
+          appendLight(gl, xfm, triangleSI, surface->index());
       }
       for (auto *surface : group->surfacesUser()) {
         if (auto *gl = surface->geometryLight())
-          appendLight(gl, xfm, userSI);
+          appendLight(gl, xfm, userSI, surface->index());
       }
     }
   });

@@ -158,7 +158,7 @@ VolumeGPUData TransferFunction1D::gpuData() const
       : nullptr;
   retval.data.tf1d.valueRange = m_valueRange;
   retval.data.tf1d.oneOverUnitDistance = 1.0f / m_unitDistance;
-  retval.data.tf1d.field = m_field->index();
+  retval.field = m_field->index();
   retval.data.tf1d.uniformColor = vec3(m_uniformColor);
   // Fold c.w · o here for the null-tfTex fallback in classifySample (that
   // path doesn't see discritizeTFData's per-bin fold).

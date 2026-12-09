@@ -150,7 +150,7 @@ VISRTX_DEVICE void renderPixel(
 
       float hitDist = surfaceHit.foundHit ? surfaceHit.t : ray.t.upper;
 
-      vec3 volumeColor(0.f);
+      VolumeMarchColors volumeColors;
       vec3 volumeNormal(0.f);
       float volumeOpacity = 0.f;
       float volumeT = 1.f;
@@ -162,14 +162,14 @@ VISRTX_DEVICE void renderPixel(
           RayType::PRIMARY,
           hitDist,
           rendererParams.inverseVolumeSamplingRate,
-          volumeColor,
+          volumeColors,
           volumeOpacity,
           trackVolumeT ? &volumeT : nullptr,
           volObjID,
           volInstID,
           &volumeNormal);
 
-      outputColor += remainingT * volumeColor;
+      outputColor += remainingT * volumeColors.appearance;
 
       bool volumeHit = volumeDepth < hitDist;
       if (volumeHit) {
@@ -177,7 +177,9 @@ VISRTX_DEVICE void renderPixel(
         const vec3 outputVolumeNormal = volumeNormalLength > MIN_NORMAL_LENGTH
             ? volumeNormal * (1.f / volumeNormalLength)
             : FALLBACK_NORMAL;
-        accumulateValue(outputAlbedo, volumeColor, outputOpacity);
+        accumulateValue(outputAlbedo,
+            volumeColors.appearance + volumeColors.scatteringAlbedo,
+            outputOpacity);
         accumulateNormal(outputNormal, outputVolumeNormal, outputOpacity);
 
         depth = volumeDepth;

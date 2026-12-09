@@ -226,21 +226,21 @@ VISRTX_DEVICE void intersectVolume()
           volumeData.bounds,
           t.lower,
           t.upper)) {
-    const auto &fieldData = ray::fieldData(frameData, volumeData);
-
-    if (box1 tRoi; rayBoxIntersection(ray::localOrigin(),
+    const auto &field = ray::fieldData(frameData, volumeData);
+    box1 clip;
+    if (!rayBoxIntersection(ray::localOrigin(),
             ray::localDirection(),
-            fieldData.roi,
-            tRoi.lower,
-            tRoi.upper)) {
-      t.lower = std::max(t.lower, tRoi.lower);
-      t.upper = std::min(t.upper, tRoi.upper);
-
-      t.lower = std::max(t.lower, ray::tmin());
-      if (t.lower < t.upper) {
-        reportIntersectionVolume(t);
-      }
-    }
+            field.roi,
+            clip.lower,
+            clip.upper))
+      return;
+    t.lower = std::max(t.lower, clip.lower);
+    t.upper = std::min(t.upper, clip.upper);
+    t.lower = std::max(t.lower, ray::tmin());
+    // Only the intersection program still has the incident trace endpoint.
+    t.upper = std::min(t.upper, ray::tmax());
+    if (t.lower < t.upper)
+      reportIntersectionVolume(t);
   }
 }
 

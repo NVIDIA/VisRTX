@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 #include "RendererFogSupport.h"
+#include "VolumeIntervalTestScene.h"
 
 #include <anari/anari_cpp/ext/std.h>
 #include <anari/ext/visrtx/makeVisRTXDevice.h>
@@ -870,6 +871,34 @@ int testQualityVolume(Scene &scene, bool colored)
   return failures;
 }
 
+int testQualityScatterToSurface(anari::Device d)
+{
+  logCase("quality/scatter-to-rear-surface");
+  Scene scene(d, "quality");
+  visrtx::volumetest::VolumeInstance medium(d, "principled");
+  auto rear = plane(d, -1.f, Vec3{1, 0, 0}, 0.f, false, 20.f);
+  const ObjectOwner rearOwner(d, rear);
+  scene.attach(rear, {}, medium.volume);
+  anari::setParameter(d, scene.renderer, "maxRayDepth", 2);
+  scene.fog("none");
+  const auto baseline = scene.render(256);
+
+  // Only a volume continuation can see the red matte plane behind the
+  // camera. The white ambient light and neutral medium add equal RGB.
+  double redExcess = 0.;
+  for (const auto &p : baseline.color)
+    redExcess += p[0] - p[1];
+  int failures =
+      !check(redExcess / PIXELS > .005, scene, "rear surface reached");
+  qualityFog(scene, true, false, true);
+  const auto fogged = scene.render(256);
+  failures += !check(fogged.color == baseline.color,
+      scene,
+      "fog leaves scattered surface radiance unchanged");
+  failures += !sameAuxiliary(baseline, fogged, scene.subtype);
+  return failures;
+}
+
 enum class Contribution
 {
   BACKDROP,
@@ -1012,6 +1041,7 @@ int main()
     failures += testQualityProxyCoverage(scene);
     failures += testQualityVolume(scene, false);
     failures += testQualityVolume(scene, true);
+    failures += testQualityScatterToSurface(d);
   }
   printf("Fog interactions: %d failures\n", failures);
   return failures ? 1 : 0;

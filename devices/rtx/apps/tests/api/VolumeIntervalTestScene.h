@@ -25,7 +25,8 @@ constexpr Box3 CROP{Vec3{-2.f, -2.f, 3.f}, Vec3{2.f, 2.f, 5.f}};
 
 struct VolumeInstance
 {
-  explicit VolumeInstance(anari::Device device);
+  explicit VolumeInstance(
+      anari::Device device, const char *volumeType = "transferFunction1D");
   ~VolumeInstance();
   VolumeInstance(const VolumeInstance &) = delete;
   VolumeInstance &operator=(const VolumeInstance &) = delete;
@@ -39,7 +40,10 @@ struct VolumeInstance
 
 struct Scene : VolumeInstance
 {
-  Scene(anari::Device device, const char *type, UVec2 size = SIZE);
+  Scene(anari::Device device,
+      const char *type,
+      UVec2 size = SIZE,
+      const char *volumeType = "transferFunction1D");
   ~Scene();
   Image render();
 
@@ -50,15 +54,21 @@ struct Scene : VolumeInstance
   anari::Frame frame;
 };
 
-inline VolumeInstance::VolumeInstance(anari::Device device) : d(device)
+inline VolumeInstance::VolumeInstance(
+    anari::Device device, const char *volumeType)
+    : d(device)
 {
   field = anari::newObject<anari::SpatialField>(d, "structuredRegular");
   fieldBounds(FULL, nullptr);
-  volume = anari::newObject<anari::Volume>(d, "transferFunction1D");
-  anari::setParameter(d, volume, "value", field);
-  anari::setParameter(d, volume, "color", Vec3{0.6f, 0.3f, 0.1f});
-  anari::setParameter(d, volume, "opacity", 0.25f);
-  anari::setParameter(d, volume, "unitDistance", 1.f);
+  volume = anari::newObject<anari::Volume>(d, volumeType);
+  const char *fieldParam =
+      std::string(volumeType) == "principled" ? "density.field" : "value";
+  anari::setParameter(d, volume, fieldParam, field);
+  if (std::string(volumeType) == "transferFunction1D") {
+    anari::setParameter(d, volume, "color", Vec3{0.6f, 0.3f, 0.1f});
+    anari::setParameter(d, volume, "opacity", 0.25f);
+    anari::setParameter(d, volume, "unitDistance", 1.f);
+  }
   anari::setParameter(d, volume, "id", 71u);
   anari::commitParameters(d, volume);
   auto group = anari::newObject<anari::Group>(d);
@@ -71,8 +81,11 @@ inline VolumeInstance::VolumeInstance(anari::Device device) : d(device)
   anari::commitParameters(d, instance);
 }
 
-inline Scene::Scene(anari::Device device, const char *type, UVec2 frameSize)
-    : VolumeInstance(device), size(frameSize)
+inline Scene::Scene(anari::Device device,
+    const char *type,
+    UVec2 frameSize,
+    const char *volumeType)
+    : VolumeInstance(device, volumeType), size(frameSize)
 {
   world = anari::newObject<anari::World>(d);
   anari::setParameterArray1D(d, world, "instance", &instance, 1);

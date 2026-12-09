@@ -34,6 +34,7 @@
 #include "gpu/gpu_decl.h"
 
 #include <vector_types.h> // ::float4
+#include <cstddef>
 #include <cstdint>
 
 // PCG-XSH-RR-32 (O'Neill 2014, "PCG: A Family of Simple Fast Space-Efficient
@@ -100,6 +101,22 @@ VISRTX_DEVICE float pcg_uniform(PCGState *s)
   // Upper 24 bits of the 32-bit PCG output → integer in [0, 2^24).
   // Multiplied by 2^-24 gives a float in [0, 1 - 2^-24] ⊂ [0, 1).
   return float(detail::pcg_advance(s) >> 8) * (1.0f / 16777216.0f);
+}
+
+// Uniform discrete index, n > 0. Reject only incomplete groups of integer
+// words (modulo bias), never a selected light based on its contribution.
+VISRTX_DEVICE size_t pcg_uniform_index(PCGState *s, size_t n)
+{
+  if (n == 1)
+    return 0;
+  const uint64_t bound = n;
+  const uint64_t threshold = (-bound) % bound;
+  uint64_t bits;
+  do {
+    bits = uint64_t(detail::pcg_advance(s)) << 32;
+    bits |= detail::pcg_advance(s);
+  } while (bits < threshold);
+  return bits % bound;
 }
 
 VISRTX_DEVICE ::float4 pcg_uniform4(PCGState *s)
