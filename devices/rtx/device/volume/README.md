@@ -29,7 +29,16 @@ This applies after field interpolation; it does not replace nonfinite voxels
 with zeros before filtering. Field ROI, instance transforms and volume
 visibility apply as usual. Only non-overlapping volumes are supported.
 
-Quality samples real collisions, direct lighting and isotropic continuation.
+Quality samples real collisions and uses the same Henyey–Greenstein phase
+function for direct lighting and continuation. Set the scalar float
+`anisotropy` to favor forward (positive) or backward (negative) scattering.
+Zero (default) is isotropic. Values in [-1,1] are limited to ±0.98 to keep
+the lobe finite; nonfinite or out-of-range inputs fall back to isotropic.
+Forward follows photon propagation: for directions pointing from the vertex
+to the camera and to the light, the phase cosine is `dot(toCamera, -toLight)`.
+Quality samples the same phase reciprocally around the camera path’s incident
+ray for continuation.
+
 Renderer ambient illuminates scattering points from infinity.
 Marching renderers currently provide attenuation only. There is no emission,
 transfer texture, unit distance or material dependency.

@@ -23,6 +23,7 @@ struct Principled : public Volume
   vec3 m_scattering{1.f};
   float m_density{1.f};
   float m_globalDensityMax{-1.f};
+  float m_anisotropy{0.f};
   bool m_valid{false};
 };
 

@@ -188,6 +188,7 @@ VISRTX_DEVICE float rayMarchAllVolumes(ScreenSample &ss,
 struct VolumeDistanceSample
 {
   VolumeEvent event{VolumeEvent::None};
+  float anisotropy{0.f};
   vec3 albedo{0.f}; // Appearance color or scattering albedo at the event.
   float depth;
   vec3 normal{0.f};
@@ -218,6 +219,8 @@ VISRTX_DEVICE VolumeDistanceSample sampleDistanceAllVolumes(
     if (didScatter) {
       sample.depth = depth;
       sample.event = volumeEvent(*hit.volume);
+      if (hit.volume->type == VolumeType::PRINCIPLED)
+        sample.anisotropy = hit.volume->data.principled.anisotropy;
       sample.objID = hit.volume->id;
       sample.instID = hit.instance->id;
       break;

@@ -673,6 +673,7 @@ struct VolumeGPUData
       float density;
       // Negative: use per-cell field bounds. Otherwise this bounds all cells.
       float globalDensityMax;
+      float anisotropy;
     } principled;
   } data;
   float stepSize;
