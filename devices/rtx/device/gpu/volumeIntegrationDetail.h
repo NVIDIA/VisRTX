@@ -138,6 +138,10 @@ VISRTX_DEVICE bool applyShadowRussianRoulette(
 
   const float maxAttn =
       glm::max(attenuation.x, glm::max(attenuation.y, attenuation.z));
+  // An arbitrarily bright volume source may survive even a very small T.
+  // Its connection carries the ratio product itself, without a dim cutoff.
+  if (ss.preserveVolumeTransmittance)
+    return !(maxAttn > 0.f);
   if (maxAttn <= TRANSMITTANCE_EPSILON) {
     attenuation = vec3(0.0f);
     return true;
@@ -154,9 +158,9 @@ VISRTX_DEVICE bool applyShadowRussianRoulette(
   return false;
 }
 
-template <typename State>
-VISRTX_DEVICE  vec3 computeWorldNormal(const State &samplerState,
-    const SpatialFieldGPUData &field,
+template <typename State, typename Field>
+VISRTX_DEVICE vec3 computeWorldNormal(const State &samplerState,
+    const Field &field,
     const vec3 &localPos,
     const mat3x4 &worldToObject)
 {
@@ -179,25 +183,125 @@ VISRTX_DEVICE  vec3 computeWorldNormal(const State &samplerState,
 // sampleNormal overloads for that state type, so each variant's hot path is
 // monomorphic.
 
-// Distance sampling via decomposition tracking (Kutz/Thiery/Novák/Iwasaki 2017):
-// inside each macrocell, split σ_t = σ_c + σ_r where σ_c = per-cell min
+// Material classification and bounds are independent of field representation.
+struct Tf1DMedium
+{
+  struct Sample
+  {
+    vec3 albedo;
+    float extinction;
+    float opacity;
+  };
+  const VolumeGPUData &volume;
+  const SpatialFieldGPUData &field;
+  VISRTX_DEVICE GridTraversal segments(const Ray &ray) const
+  {
+    return GridTraversal(ray, field.grid.dims, field.grid.objectBounds);
+  }
+  VISRTX_DEVICE vec2 extinctionBounds(size_t cell) const
+  {
+    const float2 bounds = __ldg(&volume.data.tf1d.opacityBounds[cell]);
+    return vec2(
+        opacityToExtinction(bounds.x, volume.data.tf1d.oneOverUnitDistance),
+        opacityToExtinction(bounds.y, volume.data.tf1d.oneOverUnitDistance));
+  }
+  VISRTX_DEVICE bool emptyCell(size_t cell) const
+  {
+    return __ldg(&volume.data.tf1d.opacityBounds[cell]).y <= 0.f;
+  }
+  VISRTX_DEVICE bool classify(const vec3 &, float scalar, Sample &out) const
+  {
+    const vec4 co = classifySample(volume, scalar);
+    out = {vec3(co),
+        opacityToExtinction(co.w, volume.data.tf1d.oneOverUnitDistance),
+        co.w};
+    return true;
+  }
+  VISRTX_DEVICE float stepOpacity(const Sample &sample, float dt) const
+  {
+    const float exponent = dt * volume.data.tf1d.oneOverUnitDistance;
+    return 1.f - glm::pow(1.f - sample.opacity, exponent);
+  }
+};
+
+// Physical coefficients are already per world distance. TF marching instead
+// uses unit-distance alpha, including alpha == 1 (unlike tracking's finite
+// majorant). Keep this policy outside the shared lattice loop.
+template <typename Medium>
+VISRTX_DEVICE float marchOpticalDepth(
+    const Medium &, const typename Medium::Sample &s, float dt)
+{
+  return s.extinction * dt;
+}
+
+VISRTX_DEVICE float marchOpticalDepth(
+    const Tf1DMedium &medium, const Tf1DMedium::Sample &s, float dt)
+{
+  const float exponent = dt * medium.volume.data.tf1d.oneOverUnitDistance;
+  return exponent > 0.f ? -log1pf(-s.opacity) * exponent : 0.f;
+}
+
+VISRTX_DEVICE float sampleOpticalFlight(PCGState &rng)
+{
+  // U <= 1 - 2^-24. Fast-math logf can undershoot the mathematical
+  // minimum near one; at the supported maximum rate that flushes the
+  // scaled step to zero before it even reaches the accumulator.
+  return fmaxf(0x1p-24f, -logf(fmaxf(1e-10f, pcg_uniform(&rng))));
+}
+
+// A positive flight can be smaller than half an ulp at the current cell
+// offset. Promote the walk on the first such step, keeping that very draw.
+// FP64 directed addition guarantees progress even on exceptionally long
+// walks, without charging ordinary rays FP64 arithmetic per candidate.
+struct ResidualFlight
+{
+  enum Step
+  {
+    Candidate,
+    Exit,
+    Invalid
+  };
+  float t{0.f};
+  double wideT{0.};
+  bool wide{false};
+
+  VISRTX_DEVICE Step advance(float cutoff, float invRate, PCGState &rng)
+  {
+    const float flight = sampleOpticalFlight(rng) * invRate;
+    if (!wide) {
+      const float next = t + flight;
+      if (next > t) {
+        t = next;
+        return t < cutoff ? Candidate : Exit;
+      }
+      wide = true;
+      wideT = t;
+    }
+    if (!(flight > 0.f))
+      return Invalid;
+    wideT = __dadd_ru(wideT, double(flight));
+    t = float(wideT); // The field samples FP32 positions.
+    return wideT < cutoff ? Candidate : Exit;
+  }
+};
+
+// Distance sampling via decomposition tracking (Kutz/Thiery/Novák/Iwasaki
+// 2017): inside each macrocell, split σ_t = σ_c + σ_r where σ_c = per-cell min
 // extinction (constant lower bound) and σ_r ∈ [0, σ_maj - σ_c]. Race a
 // closed-form Exp(σ_c) free-flight against a Woodcock walk on the residual.
 // Whichever fires first is the next event; both branches use the local σ_t at
 // the event point for albedo/extinction. Degenerates to pure delta tracking
 // when σ_c = 0 (sharp TF) and to closed-form analytic flight when σ_r = 0.
-template <typename State>
-VISRTX_DEVICE  float woodcockSampleDistance(ScreenSample &ss,
+template <typename State, typename Field, typename Medium>
+VISRTX_DEVICE float woodcockSampleDistance(ScreenSample &ss,
     const VolumeHit &hit,
     State &samplerState,
-    const SpatialFieldGPUData &field,
+    const Field &field,
     vec3 &albedo,
     bool &didScatter,
-    vec3 *normal)
+    vec3 *normal,
+    Medium &medium)
 {
-  const auto &volume = *hit.volume;
-  auto &svv = volume.data.tf1d;
-
   albedo = vec3(0.f);
   didScatter = false;
   if (normal)
@@ -209,13 +313,11 @@ VISRTX_DEVICE  float woodcockSampleDistance(ScreenSample &ss,
   if (!(objRay.t.lower < objRay.t.upper))
     return scatterT;
 
-  GridTraversal trav(objRay, field.grid.dims, field.grid.objectBounds);
+  auto trav = medium.segments(objRay);
   while (trav.valid()) {
-    const float2 bounds = __ldg(&svv.opacityBounds[trav.cellIndex]);
-    const float σ_min =
-        opacityToExtinction(bounds.x, svv.oneOverUnitDistance);
-    const float σ_maj =
-        opacityToExtinction(bounds.y, svv.oneOverUnitDistance);
+    const vec2 bounds = medium.extinctionBounds(trav.cellIndex);
+    const float σ_min = bounds.x;
+    const float σ_maj = bounds.y;
     const float σ_residual = fmaxf(0.f, σ_maj - σ_min);
 
     if (σ_maj <= 0.f) {
@@ -224,39 +326,43 @@ VISRTX_DEVICE  float woodcockSampleDistance(ScreenSample &ss,
     }
 
     // Closed-form control free-flight starting at trav.tEntry.
+    const float cellLength = trav.tExit - trav.tEntry;
+    const vec3 entry = objRay.org + objRay.dir * trav.tEntry;
     const float t_control = σ_min > 0.f
-        ? trav.tEntry
-            - logf(fmaxf(1e-10f, pcg_uniform(&ss.rs))) / σ_min
+        ? sampleOpticalFlight(ss.rs) / σ_min
         : std::numeric_limits<float>::infinity();
-    const float residualCutoff = fminf(t_control, trav.tExit);
+    const float residualCutoff = fminf(t_control, cellLength);
 
-    float t = trav.tEntry;
-    if (σ_residual > 0.f) {
+    if (σ_residual > 0.f && residualCutoff > 0.f) {
       // Hoist the reciprocal out of the inner candidate loop — divisions
       // by σ_residual are otherwise on the critical path for every
       // candidate's t-advance and acceptance test.
       const float invSigmaResidual = 1.0f / σ_residual;
-      while (t < residualCutoff) {
-        t += -logf(fmaxf(1e-10f, pcg_uniform(&ss.rs)))
-            * invSigmaResidual;
-        if (t >= residualCutoff)
+      ResidualFlight walk;
+      while (true) {
+        const auto step = walk.advance(residualCutoff, invSigmaResidual, ss.rs);
+        if (step == ResidualFlight::Invalid)
+          return scatterT;
+        if (step == ResidualFlight::Exit)
           break;
 
-        const vec3 p = objRay.org + objRay.dir * t;
+        const float t = walk.t;
+        const vec3 p = entry + objRay.dir * t;
         const float s = sampleValue(samplerState, field, p);
         if (glm::isnan(s))
           continue;
 
-        const vec4 co = classifySample(volume, s);
-        const float σ_t_p =
-            opacityToExtinction(co.w, svv.oneOverUnitDistance);
+        typename Medium::Sample co;
+        if (!medium.classify(p, s, co))
+          return scatterT;
+        const float σ_t_p = co.extinction;
         // σ_t_p ≥ σ_min by construction; residual at p is σ_t_p - σ_min.
         const float σ_r_p = fmaxf(0.f, σ_t_p - σ_min);
         if (σ_r_p * invSigmaResidual > pcg_uniform(&ss.rs)) {
-          albedo = vec3(co);
+          albedo = co.albedo;
           didScatter = true;
           scatterPos = p;
-          scatterT = t;
+          scatterT = trav.tEntry + t;
           break;
         }
       }
@@ -265,15 +371,17 @@ VISRTX_DEVICE  float woodcockSampleDistance(ScreenSample &ss,
     // If the residual walk didn't fire, accept the control flight if it
     // landed inside the cell. Every control event is real (σ_min is a lower
     // bound on σ_t).
-    if (!didScatter && t_control < trav.tExit) {
-      const vec3 p = objRay.org + objRay.dir * t_control;
+    if (!didScatter && t_control < cellLength) {
+      const vec3 p = entry + objRay.dir * t_control;
       const float s = sampleValue(samplerState, field, p);
       if (!glm::isnan(s)) {
-        const vec4 co = classifySample(volume, s);
-        albedo = vec3(co);
+        typename Medium::Sample co;
+        if (!medium.classify(p, s, co))
+          return scatterT;
+        albedo = co.albedo;
         didScatter = true;
         scatterPos = p;
-        scatterT = t_control;
+        scatterT = trav.tEntry + t_control;
       }
     }
 
@@ -297,27 +405,23 @@ VISRTX_DEVICE  float woodcockSampleDistance(ScreenSample &ss,
 // σ_r_maj = σ_maj - σ_c, accumulating attenuation *= (1 - σ_r / σ_r_maj) per
 // candidate. Tighter than plain ratio tracking when σ_c > 0; degenerates to
 // plain ratio tracking when σ_c = 0.
-template <typename State>
-VISRTX_DEVICE  void woodcockRatioTrackTransmittance(ScreenSample &ss,
+template <typename State, typename Field, typename Medium>
+VISRTX_DEVICE void woodcockRatioTrackTransmittance(ScreenSample &ss,
     const VolumeHit &hit,
     State &samplerState,
-    const SpatialFieldGPUData &field,
-    vec3 &attenuation)
+    const Field &field,
+    vec3 &attenuation,
+    Medium &medium)
 {
-  const auto &volume = *hit.volume;
-  auto &svv = volume.data.tf1d;
-
   const Ray objRay = hit.localRay;
   if (!(objRay.t.lower < objRay.t.upper))
     return;
 
-  GridTraversal trav(objRay, field.grid.dims, field.grid.objectBounds);
+  auto trav = medium.segments(objRay);
   while (trav.valid()) {
-    const float2 bounds = __ldg(&svv.opacityBounds[trav.cellIndex]);
-    const float σ_min =
-        opacityToExtinction(bounds.x, svv.oneOverUnitDistance);
-    const float σ_maj =
-        opacityToExtinction(bounds.y, svv.oneOverUnitDistance);
+    const vec2 bounds = medium.extinctionBounds(trav.cellIndex);
+    const float σ_min = bounds.x;
+    const float σ_maj = bounds.y;
     const float σ_residual = fmaxf(0.f, σ_maj - σ_min);
 
     if (σ_maj <= 0.f) {
@@ -339,21 +443,24 @@ VISRTX_DEVICE  void woodcockRatioTrackTransmittance(ScreenSample &ss,
     if (σ_residual > 0.f) {
       // Hoist the reciprocal — same rationale as sampleDistance.
       const float invSigmaResidual = 1.0f / σ_residual;
-      float t = trav.tEntry;
+      const vec3 entry = objRay.org + objRay.dir * trav.tEntry;
+      ResidualFlight walk;
       while (true) {
-        t += -logf(fmaxf(1e-10f, pcg_uniform(&ss.rs)))
-            * invSigmaResidual;
-        if (t >= trav.tExit)
+        const auto step = walk.advance(cellLength, invSigmaResidual, ss.rs);
+        if (step == ResidualFlight::Invalid)
+          return;
+        if (step == ResidualFlight::Exit)
           break;
 
-        const vec3 p = objRay.org + objRay.dir * t;
+        const vec3 p = entry + objRay.dir * walk.t;
         const float s = sampleValue(samplerState, field, p);
         if (glm::isnan(s))
           continue;
 
-        const vec4 co = classifySample(volume, s);
-        const float σ_t_p =
-            opacityToExtinction(co.w, svv.oneOverUnitDistance);
+        typename Medium::Sample co;
+        if (!medium.classify(p, s, co))
+          return;
+        const float σ_t_p = co.extinction;
         const float σ_r_p = fmaxf(0.f, σ_t_p - σ_min);
         const float ratio = glm::clamp(σ_r_p * invSigmaResidual, 0.f, 1.f);
         attenuation *= (1.0f - ratio);
@@ -374,12 +481,13 @@ VISRTX_DEVICE  void woodcockRatioTrackTransmittance(ScreenSample &ss,
 // this is deterministic emission-absorption ray marching: the macrocell
 // `maxOpacity` is used only as an empty-cell flag, never as a majorant for
 // null-collision sampling.
-template <typename State>
+template <typename State, typename Field, typename Medium>
 VISRTX_DEVICE float latticeRayMarchVolume(ScreenSample &ss,
     const VolumeHit &hit,
     State &samplerState,
-    const SpatialFieldGPUData &field,
-    VolumeMarch &march)
+    const Field &field,
+    VolumeMarch &march,
+    Medium &medium)
 {
   const auto &volume = *hit.volume;
 
@@ -396,6 +504,18 @@ VISRTX_DEVICE float latticeRayMarchVolume(ScreenSample &ss,
   Ray objRay = hit.localRay;
   if (!(objRay.t.lower < objRay.t.upper))
     return std::numeric_limits<float>::max();
+
+  const float length = objRay.t.upper - objRay.t.lower;
+  if (!isfinite(length))
+    return std::numeric_limits<float>::max();
+  // Tile the clipped interval even when it is shorter than one step.
+  // Work in interval-relative distance so small steps still advance.
+  dt = length / fmaxf(1.f, ceilf(length / dt));
+  if (!(dt > 0.f))
+    return std::numeric_limits<float>::max();
+  const float base = objRay.t.lower;
+  objRay.org += base * objRay.dir;
+  objRay.t = {0.f, length};
 
   float depth = std::numeric_limits<float>::max();
 
@@ -415,12 +535,12 @@ VISRTX_DEVICE float latticeRayMarchVolume(ScreenSample &ss,
     return march.transmittance ? *march.transmittance == 0.f
                                : opacity >= MAX_OPACITY_THRESHOLD;
   };
-  GridTraversal trav(objRay, field.grid.dims, field.grid.objectBounds);
+  auto trav = medium.segments(objRay);
   while (trav.valid()) {
     if (opaque())
       break;
 
-    if (__ldg(&volume.data.tf1d.opacityBounds[trav.cellIndex]).y <= 0.f) {
+    if (medium.emptyCell(trav.cellIndex)) {
       trav.next();
       continue;
     }
@@ -439,13 +559,14 @@ VISRTX_DEVICE float latticeRayMarchVolume(ScreenSample &ss,
 
       const float s = sampleValue(samplerState, field, p);
       if (!glm::isnan(s)) {
-        const vec4 co = classifySample(volume, s);
-        const float exponent = dt * volume.data.tf1d.oneOverUnitDistance;
+        typename Medium::Sample co;
+        if (!medium.classify(p, s, co))
+          goto finishMarch;
         const float stepTau =
-            march.transmittance && exponent > 0.f ? -log1pf(-co.w) * exponent : 0.f;
+            march.transmittance ? marchOpticalDepth(medium, co, dt) : 0.f;
         const float stepAlpha = march.transmittance
             ? -expm1f(-stepTau)
-            : 1.f - glm::pow(1.f - co.w, exponent);
+            : medium.stepOpacity(co, dt);
         const float T =
             march.transmittance ? *march.transmittance : 1.f - opacity;
         if (march.transmittance) {
@@ -456,7 +577,7 @@ VISRTX_DEVICE float latticeRayMarchVolume(ScreenSample &ss,
         }
         if (stepAlpha > 0.0f) {
           if (march.albedo)
-            *march.albedo += T * (stepAlpha * vec3(co));
+            *march.albedo += T * (stepAlpha * co.albedo);
           opacity += (1.f - opacity) * stepAlpha;
 
           if (opacity > MIN_OPACITY_THRESHOLD
@@ -493,8 +614,53 @@ finishMarch:
     }
   }
 
-  return depth;
+  return depth < std::numeric_limits<float>::max() ? depth + base : depth;
 }
 
+// Select the classification once per ray segment, outside the tracking loop.
+template <typename F>
+VISRTX_DEVICE auto withMedium(
+    const VolumeGPUData &v, const SpatialFieldGPUData &field, F evaluate)
+{
+  Tf1DMedium medium{v, field};
+  return evaluate(medium);
+}
+
+template <typename State>
+VISRTX_DEVICE float woodcockSampleDistance(ScreenSample &ss,
+    const VolumeHit &hit,
+    State &state,
+    const SpatialFieldGPUData &field,
+    vec3 &albedo,
+    bool &didScatter,
+    vec3 *normal)
+{
+  return withMedium(*hit.volume, field, [&](auto &medium) {
+    return woodcockSampleDistance(
+        ss, hit, state, field, albedo, didScatter, normal, medium);
+  });
+}
+template <typename State>
+VISRTX_DEVICE void woodcockRatioTrackTransmittance(ScreenSample &ss,
+    const VolumeHit &hit,
+    State &state,
+    const SpatialFieldGPUData &field,
+    vec3 &attenuation)
+{
+  withMedium(*hit.volume, field, [&](auto &medium) {
+    woodcockRatioTrackTransmittance(ss, hit, state, field, attenuation, medium);
+  });
+}
+template <typename State>
+VISRTX_DEVICE float latticeRayMarchVolume(ScreenSample &ss,
+    const VolumeHit &hit,
+    State &state,
+    const SpatialFieldGPUData &field,
+    VolumeMarch &march)
+{
+  return withMedium(*hit.volume, field, [&](auto &medium) {
+    return latticeRayMarchVolume(ss, hit, state, field, march, medium);
+  });
+}
 } // namespace detail
 } // namespace visrtx
