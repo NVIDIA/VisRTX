@@ -186,6 +186,7 @@ VISRTX_DEVICE vec3 computeWorldNormal(const State &samplerState,
 // Material classification and bounds are independent of field representation.
 struct Tf1DMedium
 {
+  static constexpr VolumeEvent event = VolumeEvent::Appearance;
   struct Sample
   {
     vec3 albedo;
@@ -243,6 +244,7 @@ VISRTX_DEVICE float marchOpticalDepth(
 
 struct PrincipledMedium
 {
+  static constexpr VolumeEvent event = VolumeEvent::Scatter;
   struct Sample
   {
     vec3 albedo;
@@ -273,7 +275,8 @@ struct PrincipledMedium
   }
   VISRTX_DEVICE bool classify(const vec3 &,
       float density,
-      Sample &out) const
+      Sample &out,
+      float *anisotropy = nullptr) const
   {
     // Nonpositive and nonfinite native samples are vacuum, not a failed
     // coefficient evaluation (which terminates the segment).
@@ -281,6 +284,8 @@ struct PrincipledMedium
       density = 0.f;
     const auto &p = volume.data.principled;
     out = {p.scattering, density * p.density};
+    if (anisotropy)
+      *anisotropy = p.anisotropy;
     return true;
   }
   VISRTX_DEVICE float stepOpacity(const Sample &s, float dt) const
@@ -521,6 +526,69 @@ VISRTX_DEVICE void woodcockRatioTrackTransmittance(ScreenSample &ss,
   }
 }
 
+// One interval-local position proposal. The uniform candidate also covers
+// skipped cells and sub-bin structure that the jittered lattice never saw.
+struct ScatterPositionGuide
+{
+  float uniformT, uniformTau{0.f}, uniformGuideSigma{0.f};
+  float guideTau{0.f}, mass{0.f};
+  struct Bin
+  {
+    float lo, hi, sigma, alpha, tauBefore;
+  } selected{};
+
+  VISRTX_DEVICE void observe(
+      PCGState &rng, float lo, float hi, float sigma, bool guideOpen)
+  {
+    if (!(hi > lo && sigma > 0.f && isfinite(sigma)))
+      return;
+    const float h = hi - lo;
+    uniformTau += sigma * fminf(h, fmaxf(0.f, uniformT - lo));
+    if (!guideOpen)
+      return;
+
+    const float opticalDepth = sigma * h;
+    const float alpha = -expm1f(-opticalDepth);
+    const float w = expf(-guideTau) * alpha;
+    if (w > 0.f) {
+      mass += w;
+      if (uniformT >= lo && uniformT < hi)
+        uniformGuideSigma = sigma;
+      if (pcg_uniform(&rng) * mass < w)
+        selected = {lo, hi, sigma, alpha, guideTau};
+    }
+    guideTau += opticalDepth;
+  }
+
+  struct Point
+  {
+    float t;
+    double transmissionOverPdf;
+  };
+
+  VISRTX_DEVICE Point sample(PCGState &rng, float length) const
+  {
+    constexpr float uniformFraction = 1.f / 8.f;
+    float t = uniformT, tau = uniformTau, sigma = uniformGuideSigma;
+    if (mass > 0.f && pcg_uniform(&rng) >= uniformFraction) {
+      const auto &b = selected;
+      // Inverse CDF of the truncated exponential in the reservoir bin.
+      const float delta = -log1pf(-pcg_uniform(&rng) * b.alpha) / b.sigma;
+      t = fminf(b.lo + delta, nextafterf(b.hi, b.lo));
+      tau = b.tauBefore + b.sigma * (t - b.lo);
+      sigma = b.sigma;
+    }
+    // Evaluate BOTH component densities at this point. Outside the guide
+    // sigma is zero, not the (possibly nonzero) actual local extinction.
+    const double T = exp(-double(tau));
+    const double uniformPdf = 1. / length;
+    const double pdf = mass > 0.f
+        ? uniformFraction * uniformPdf + (1.f - uniformFraction) * sigma * T / mass
+        : uniformPdf;
+    return {t, T / pdf};
+  }
+};
+
 // Front-to-back lattice integration (the non-distance-sampling renderers'
 // shadow / AOV path). Sample positions across the whole interval lie on a
 // fixed dt-spaced lattice; each macrocell continues marching where the
@@ -574,8 +642,11 @@ VISRTX_DEVICE float latticeRayMarchVolume(ScreenSample &ss,
   const float jitter =
       pcg_uniform(&ss.rs) * fminf(dt, objRay.t.upper - objRay.t.lower);
   float nextSampleT = objRay.t.lower + jitter;
+  VolumeScatterSample *scatter =
+      Medium::event == VolumeEvent::Scatter ? march.scatter : nullptr;
   float &opacity = march.opacity;
   const float entryOpacity = opacity;
+  ScatterPositionGuide guide{scatter ? length * pcg_uniform(&ss.rs) : 0.f};
   const float entryT =
       march.transmittance ? *march.transmittance : 1.f - opacity;
   float tau = 0.f;
@@ -583,9 +654,13 @@ VISRTX_DEVICE float latticeRayMarchVolume(ScreenSample &ss,
     return march.transmittance ? *march.transmittance == 0.f
                                : opacity >= MAX_OPACITY_THRESHOLD;
   };
+  auto finished = [&]() {
+    return opaque() && (!scatter || nextSampleT - jitter >= guide.uniformT);
+  };
+
   auto trav = medium.segments(objRay);
   while (trav.valid()) {
-    if (opaque())
+    if (finished())
       break;
 
     if (medium.emptyCell(trav.cellIndex)) {
@@ -601,7 +676,7 @@ VISRTX_DEVICE float latticeRayMarchVolume(ScreenSample &ss,
     }
 
     while (nextSampleT < trav.tExit) {
-      if (opaque())
+      if (finished())
         break;
       const vec3 p = objRay.org + objRay.dir * nextSampleT;
 
@@ -617,6 +692,19 @@ VISRTX_DEVICE float latticeRayMarchVolume(ScreenSample &ss,
             : medium.stepOpacity(co, dt);
         const float T =
             march.transmittance ? *march.transmittance : 1.f - opacity;
+        if constexpr (Medium::event == VolumeEvent::Scatter) {
+          if (scatter && stepAlpha > 0.f) {
+            // Adjacent bins share the same floating-point endpoint. Gaps
+            // skipped by the DDA carry no mass. Freeze the guide at the
+            // ordinary cutoff, independent of the uniform candidate, but
+            // still march the latter's prefix if it lies in the opaque tail.
+            guide.observe(ss.rs,
+                fmaxf(0.f, nextSampleT - jitter),
+                fminf(length, (nextSampleT + dt) - jitter),
+                co.extinction,
+                !opaque());
+          }
+        }
         if (march.transmittance) {
           // Integrate optical depth independently of rounded step/total
           // coverage. In particular, tiny steps must not each round T to 1.
@@ -640,6 +728,23 @@ VISRTX_DEVICE float latticeRayMarchVolume(ScreenSample &ss,
       nextSampleT = next;
     }
     trav.next();
+  }
+
+  if constexpr (Medium::event == VolumeEvent::Scatter) {
+    if (scatter) {
+      const auto point = guide.sample(ss.rs, length);
+      const vec3 p = objRay.org + objRay.dir * point.t;
+      typename Medium::Sample co;
+      if (medium.classify(
+              p, sampleValue(samplerState, field, p), co, &scatter->anisotropy)
+          && isfinite(co.extinction)) {
+        scatter->t = base + point.t;
+        // T/p * extinction alone may overflow for a uniform hit on a
+        // missed spike. Narrow only after applying the actual channel albedo.
+        scatter->weight = vec3(glm::dvec3(co.albedo)
+            * (entryT * point.transmissionOverPdf * co.extinction));
+      }
+    }
   }
 
 finishMarch:

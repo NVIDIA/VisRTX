@@ -29,6 +29,7 @@ VISRTX_DEVICE vec3 sampleNormal(
 }
 struct ConstantMedium
 {
+  static constexpr VolumeEvent event = VolumeEvent::Appearance;
   struct Sample
   {
     vec3 albedo;
@@ -146,6 +147,182 @@ bool checkShortFlights()
         && std::abs(r.positionZ * rate - 2. * distance) < 2.e-6
         && r.ratioProbes == 2 && r.transmission == transmission;
   }
+  return ok;
+}
+
+// The camera-side estimator alone (no phase, light PDF or shadow noise).
+// A clipped, scaled ray makes one unit of world distance span two local units.
+enum LightingScene
+{
+  Layers,
+  Unresolved,
+  OpaqueTail,
+  Vacuum,
+  ScaledSpike,
+  ThinLayers // optically thin, nearly equal bin masses
+};
+
+struct LayeredScatter : ConstantMedium
+{
+  static constexpr VolumeEvent event = VolumeEvent::Scatter;
+  LightingScene scene;
+  VISRTX_DEVICE GridTraversal segments(const Ray &ray) const
+  {
+    return GridTraversal(ray, ivec3(1, 1, 16), {vec3(-1), vec3(1, 1, 3)});
+  }
+  VISRTX_DEVICE bool emptyCell(size_t i) const
+  {
+    // In local z the layers occupy [.5,.75) and [1.5,1.625), i.e.
+    // DDA cells 6 and 10. Skip the gap without resetting the jitter.
+    return (scene == Layers || scene == ThinLayers) && i != 6 && i != 10;
+  }
+  VISRTX_DEVICE bool classify(
+      const vec3 &p, float, Sample &out, float *g = nullptr)
+  {
+    const float x = .5f * p.z;
+    float sigma = 0.f;
+    if (scene == Layers || scene == ThinLayers) {
+      if (x >= .25f && x < .375f)
+        sigma = 8.f;
+      else if (x >= .75f && x < .8125f)
+        sigma = 16.f;
+      if (scene == ThinLayers)
+        sigma *= 1.e-8f;
+    } else if (scene == Unresolved || scene == ScaledSpike) {
+      if (x >= .5f && x < .515625f)
+        sigma = scene == Unresolved ? 4.f : 0x1p102f;
+    } else if (scene == OpaqueTail)
+      sigma = x < .25f ? 32.f : 2.f;
+    out = {vec3(scene == ScaledSpike ? 0x1p-20f
+                   : x < .5f         ? .25f
+                                     : .75f),
+        sigma};
+    if (g)
+      *g = x;
+    return true;
+  }
+};
+
+struct LightingResult
+{
+  float x, w, bias, jitter;
+};
+__global__ void lighting(LightingResult *out, LightingScene scene)
+{
+  const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+  ScreenSample ss{};
+  pcg_init(&ss.rs, detail::pcg_mix64(i), 54);
+  auto copy = ss.rs;
+  const float jitter = pcg_uniform(&copy);
+  VolumeGPUData volume{};
+  volume.stepSize = scene == Unresolved || scene == ScaledSpike ? 2.f : .125f;
+  VolumeHit hit{};
+  hit.volume = &volume;
+  hit.localRay = scene == ScaledSpike
+      ? Ray{vec3(0), vec3(0, 0, 0x1p-31f), {0.f, 0x1p32f}}
+      : Ray{vec3(0, 0, -4), vec3(0, 0, 2), {2.f, 3.f}};
+  SpatialFieldGPUData field{};
+  ConstantField state{};
+  LayeredScatter medium{{1.f}, scene};
+  VolumeScatterSample sample;
+  VolumeMarch march{0.f, 1.f};
+  float entryT = .6f;
+  if (scene != OpaqueTail)
+    march.transmittance = &entryT;
+  march.scatter = &sample;
+  detail::latticeRayMarchVolume(ss, hit, state, field, march, medium);
+  out[i] = {scene == ScaledSpike ? sample.t * 0x1p-32f : sample.t - 2.f,
+      sample.weight.x,
+      sample.anisotropy,
+      jitter};
+}
+
+bool checkLighting()
+{
+  constexpr int N = 131072;
+  LightingResult *device = nullptr;
+  std::vector<LightingResult> rows(N);
+  if (cudaMalloc(&device, N * sizeof(rows[0])) != cudaSuccess)
+    return false;
+  bool ok = true;
+  for (auto scene :
+      {Layers, Unresolved, OpaqueTail, Vacuum, ScaledSpike, ThinLayers}) {
+    const double scale = scene == ThinLayers ? 1.e-8 : 1.;
+    lighting<<<N / 256, 256>>>(device, scene);
+    const auto err = cudaMemcpy(
+        rows.data(), device, N * sizeof(rows[0]), cudaMemcpyDeviceToHost);
+    if (err != cudaSuccess) {
+      fprintf(stderr, "%s\n", cudaGetErrorString(err));
+      ok = false;
+      break;
+    }
+    int nonzero = 0, bad = 0;
+    double sum = 0.;
+    for (auto r : rows) {
+      // Use the local coordinate returned by the real coefficient evaluation;
+      // translating back to absolute ray t can round near a layer boundary.
+      const double x = r.bias;
+      double sigma = 0., tau = 0., guideSigma = 0., guideMass = 0.;
+      const auto clip = [](double t, double width) {
+        return fmin(fmax(t, 0.), width);
+      };
+      if (scene == Layers || scene == ThinLayers) {
+        sigma = scale
+            * (x >= .25 && x < .375         ? 8.
+                    : x >= .75 && x < .8125 ? 16.
+                                            : 0.);
+        tau = scale * (8. * clip(x - .25, .125) + 16. * clip(x - .75, .0625));
+        guideMass = -expm1(-2. * scale);
+        guideSigma = sigma;
+      } else if (scene == Unresolved || scene == ScaledSpike) {
+        // One jittered bin usually misses the entire narrow structure. The
+        // true sigma at the lighting point is not the bin's guide sigma.
+        // In the scaled spike, sigma*length overflows float, but
+        // the final per-channel estimate, including its albedo, does not.
+        const double opticalDepth = scene == ScaledSpike ? 0x1p134 : 4.;
+        guideSigma = r.jitter >= .5 && r.jitter < .515625 ? opticalDepth : 0.;
+        guideMass = -expm1(-guideSigma);
+        tau = x * guideSigma;
+        sigma = x >= .5 && x < .515625 ? opticalDepth : 0.;
+      } else if (scene == OpaqueTail) {
+        // Coverage early-out after tau=8: no proposal mass in the tail, but
+        // a uniform tail hit must still integrate its prefix beyond cutoff.
+        sigma = x < .25 ? 32. : 2.;
+        tau = 32. * fmin(x, .25) + 2. * fmax(0., x - .25);
+        guideSigma = x < .25 ? 32. : 0.;
+        guideMass = -expm1(-8.);
+      }
+      const double T = exp(-tau);
+      const double pdf =
+          guideMass > 0. ? .125 + .875 * guideSigma * T / guideMass : 1.;
+      const double albedo = scene == ScaledSpike ? 0x1p-20 : x < .5 ? .25 : .75;
+      const double w =
+          (scene == OpaqueTail ? 1. : .6) * T * sigma * albedo / pdf;
+      bad += !(fabs(r.x - x) < 2.e-6 && x >= 0. && x <= 1.
+          && fabs(r.w - w) <= 2.e-6 * scale + 2.e-5 * w);
+      sum += r.w;
+      nonzero += r.w > 0.f;
+    }
+    const double mean = sum / N;
+    printf("lighting scene=%d mean=%g hits=%d/%d mixture-weight errors=%d\n",
+        int(scene),
+        mean,
+        nonzero,
+        N,
+        bad);
+    ok &= bad == 0;
+    if (scene == Layers || scene == ThinLayers) {
+      const double target = .6 * (-expm1(-scale)) * (.25 + .75 * exp(-scale));
+      ok &= fabs(mean - target) < .01 * target && nonzero > .85 * N;
+    } else if (scene == Unresolved) {
+      const double a = 1. / 64.;
+      const double target =
+          .6 * .75 * ((1. - a) * 4. * a + a * (exp(-2.) - exp(-4. * (.5 + a))));
+      ok &= fabs(mean - target) < .002;
+    } else if (scene == Vacuum)
+      ok &= nonzero == 0;
+  }
+  cudaFree(device);
   return ok;
 }
 
@@ -313,7 +490,7 @@ __global__ void evaluate(Result *out, unsigned count)
 int main()
 {
   using namespace visrtx;
-  if (!checkShortFlights())
+  if (!checkShortFlights() || !checkLighting())
     return 1;
   constexpr unsigned N = 100000;
   Result *device = nullptr;
