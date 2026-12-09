@@ -73,7 +73,7 @@ VISRTX_DEVICE float sampleDistanceVolume(ScreenSample &ss,
     vec3 *normal = nullptr)
 {
   const auto &field =
-      getSpatialFieldData(*ss.frameData, hit.volume->data.tf1d.field);
+      getSpatialFieldData(*ss.frameData, hit.volume->field);
   return optixDirectCall<float>(uint32_t(field.samplerCallableIndex)
           + uint32_t(SpatialFieldSamplerEntryPoints::SampleDistance),
       &ss,
@@ -87,7 +87,7 @@ VISRTX_DEVICE void ratioTrackTransmittanceVolume(
     ScreenSample &ss, const VolumeHit &hit, vec3 &attenuation)
 {
   const auto &field =
-      getSpatialFieldData(*ss.frameData, hit.volume->data.tf1d.field);
+      getSpatialFieldData(*ss.frameData, hit.volume->field);
   optixDirectCall<void>(uint32_t(field.samplerCallableIndex)
           + uint32_t(SpatialFieldSamplerEntryPoints::RatioTrackTransmittance),
       &ss,
@@ -98,11 +98,19 @@ VISRTX_DEVICE void ratioTrackTransmittanceVolume(
 VISRTX_DEVICE float rayMarchVolume(
     ScreenSample &ss, const VolumeHit &hit, VolumeMarch &march)
 {
-  const auto &field = getSpatialFieldData(*ss.frameData, hit.volume->data.tf1d.field);
+  const auto &field = getSpatialFieldData(*ss.frameData, hit.volume->field);
   return optixDirectCall<float>(uint32_t(field.samplerCallableIndex)
           + uint32_t(SpatialFieldSamplerEntryPoints::RayMarchVolume),
       &ss, &hit, &march);
 }
+
+// Transfer-function appearance is both visible color and a denoising AOV.
+// A physical medium's albedo is only an AOV, never a source of radiance.
+struct VolumeMarchColors
+{
+  vec3 appearance{0.f};
+  vec3 scatteringAlbedo{0.f};
+};
 
 // ---------------------------------------------------------------------------
 // RAY_TYPE-templated outer loops. Surface / shadow / AOV pass each picks
@@ -116,7 +124,7 @@ VISRTX_DEVICE float rayMarchAllVolumes(ScreenSample &ss,
     RAY_TYPE type,
     float tfar,
     float invSamplingRate,
-    vec3 &color,
+    VolumeMarchColors &colors,
     float &opacity,
     float *transmittance,
     uint32_t &objID,
@@ -126,6 +134,7 @@ VISRTX_DEVICE float rayMarchAllVolumes(ScreenSample &ss,
   VolumeHit hit;
   ray.t.upper = tfar;
   float depth = std::numeric_limits<float>::max();
+  float scatterCoverage = 0.f;
   if (normal)
     *normal = vec3(0.f);
 
@@ -142,11 +151,14 @@ VISRTX_DEVICE float rayMarchAllVolumes(ScreenSample &ss,
 
     // Ray march through this volume segment
     vec3 thisNormal(0.f);
+    const bool physical = volumeEvent(*hit.volume) == VolumeEvent::Scatter;
     VolumeMarch march{opacity, invSamplingRate};
-    march.albedo = &color;
+    march.albedo = physical ? &colors.scatteringAlbedo : &colors.appearance;
     march.normal = normal ? &thisNormal : nullptr;
     march.transmittance = transmittance;
     const float thisDepth = rayMarchVolume(ss, hit, march);
+    if (physical && !transmittance)
+      scatterCoverage += march.opacity - opacity;
     opacity = march.opacity;
     // Track closest intersection depth
     if (thisDepth < depth) {
@@ -167,18 +179,16 @@ VISRTX_DEVICE float rayMarchAllVolumes(ScreenSample &ss,
   // Only the legacy Fast/Debug preview gates TF transport on a first hit.
   // Interactive returns the integrated appearance and coverage even on a miss.
   if (!transmittance && !(depth < tfar)) {
-    color = vec3(0.f);
-    opacity = 0.f;
+    colors.appearance = vec3(0.f);
+    opacity = scatterCoverage;
   }
   return depth;
 }
 
-enum class VolumeEvent { None, TfAppearance };
-
 struct VolumeDistanceSample
 {
   VolumeEvent event{VolumeEvent::None};
-  vec3 albedo{0.f}; // Color of the accepted TF sample.
+  vec3 albedo{0.f}; // Appearance color or scattering albedo at the event.
   float depth;
   vec3 normal{0.f};
   uint32_t objID{~0u};
@@ -207,7 +217,7 @@ VISRTX_DEVICE VolumeDistanceSample sampleDistanceAllVolumes(
         needNormal ? &sample.normal : nullptr);
     if (didScatter) {
       sample.depth = depth;
-      sample.event = VolumeEvent::TfAppearance;
+      sample.event = volumeEvent(*hit.volume);
       sample.objID = hit.volume->id;
       sample.instID = hit.instance->id;
       break;

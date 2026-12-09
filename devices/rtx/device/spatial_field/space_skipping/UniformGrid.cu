@@ -31,6 +31,8 @@
 
 #include <cuda_runtime_api.h>
 #include <limits>
+#include <thrust/transform_reduce.h>
+#include <thrust/execution_policy.h>
 #include "UniformGrid.h"
 #include "UniformGridAccessors.h"
 #include "gpu/gpu_math.h"
@@ -40,6 +42,7 @@ namespace visrtx {
 
 // Defined in UniformGridCustom.cu (a separate TU so it can include the custom
 // sampler dispatch header). Default stream; the cudaFree below synchronizes.
+bool hasConservativeCustomValueRanges();
 void launchCustomValueRanges(box1 *valueRanges,
     ivec3 mcDims,
     box3 objectBounds,
@@ -160,27 +163,40 @@ void UniformGrid::init(ivec3 dims, box3 objectBounds)
 
   size_t n = numCells();
 
-  cudaFree(m_valueRanges);
-
+  cleanup();
   cudaMalloc(&m_valueRanges, n * sizeof(box1));
 }
 
 void UniformGrid::computeValueRanges(const SpatialFieldGPUData &sfgd)
 {
+  m_densityRanges = DensityRanges::Unavailable;
+  m_densityMax = -1.f;
+  if (!m_valueRanges)
+    return;
   size_t numMCs = numCells();
   size_t numThreads = 1024;
 
   // Temporary device upload — we don't have access to the framedata store
   SpatialFieldGPUData *sfgdDevice = {};
-  cudaMalloc(&sfgdDevice, sizeof(sfgd));
-  cudaMemcpy(sfgdDevice, &sfgd, sizeof(sfgd), cudaMemcpyHostToDevice);
+  if (cudaMalloc(&sfgdDevice, sizeof(sfgd)) != cudaSuccess)
+    return;
+  if (cudaMemcpy(sfgdDevice, &sfgd, sizeof(sfgd), cudaMemcpyHostToDevice)
+      != cudaSuccess) {
+    cudaFree(sfgdDevice);
+    return;
+  }
 
 #define LAUNCH_BUILD_GRID(Accessor)                                            \
   computeValueRangesGPU<Accessor><<<iDivUp(numMCs, numThreads), numThreads>>>( \
       m_valueRanges, m_dims, m_fieldDims, sfgdDevice)
 
+  // Index-space voxel bins do not in general coincide with object-space
+  // macrocells for rectilinear or transformed NanoVDB grids. Their union is
+  // nevertheless conservative. Do not use a per-index-bin max there.
+  DensityRanges ranges = DensityRanges::Global;
   switch (sfgd.samplerCallableIndex) {
   case SbtCallableEntryPoints::SpatialFieldSamplerRegular:
+    ranges = DensityRanges::Local;
     LAUNCH_BUILD_GRID(SpatialFieldAccessor<cudaTextureObject_t>);
     break;
   case SbtCallableEntryPoints::SpatialFieldSamplerNvdbFp4:
@@ -217,16 +233,46 @@ void UniformGrid::computeValueRanges(const SpatialFieldGPUData &sfgd)
     LAUNCH_BUILD_GRID(NvdbRectilinearSpatialFieldAccessor<float>);
     break;
   case SbtCallableEntryPoints::SpatialFieldSamplerCustom:
+    ranges = hasConservativeCustomValueRanges() ? DensityRanges::Local
+                                                : DensityRanges::Unavailable;
     launchCustomValueRanges(
         m_valueRanges, m_dims, m_objectBounds, sfgdDevice, /*stream=*/0);
     break;
   default:
+    ranges = DensityRanges::Unavailable;
     break;
   }
 
 #undef LAUNCH_BUILD_GRID
 
-  cudaFree(sfgdDevice);
+  const auto launch = cudaGetLastError();
+  if (cudaFree(sfgdDevice) == cudaSuccess && launch == cudaSuccess)
+    m_densityRanges = ranges;
+}
+
+bool UniformGrid::densityBounds(float &maximum, bool &local)
+{
+  if (!m_valueRanges || m_densityRanges == DensityRanges::Unavailable)
+    return false;
+  if (m_densityMax < 0.f) {
+    try {
+      m_densityMax = thrust::transform_reduce(
+          thrust::device,
+          m_valueRanges,
+          m_valueRanges + numCells(),
+          [] __device__(const box1 &b) -> float {
+            // Empty cells have upper=-inf. Reject NaN or unbounded maxima.
+            return isnan(b.upper) ? INFINITY : fmaxf(0.f, b.upper);
+          },
+          0.f,
+          thrust::maximum<float>());
+    } catch (const std::exception &) {
+      return false;
+    }
+  }
+  maximum = m_densityMax;
+  local = m_densityRanges == DensityRanges::Local;
+  return std::isfinite(maximum);
 }
 
 void UniformGrid::cleanup()
@@ -234,6 +280,8 @@ void UniformGrid::cleanup()
   cudaFree(m_valueRanges);
 
   m_valueRanges = nullptr;
+  m_densityRanges = DensityRanges::Unavailable;
+  m_densityMax = -1.f;
 }
 
 UniformGridData UniformGrid::gpuData() const

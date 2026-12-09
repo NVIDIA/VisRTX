@@ -1,0 +1,86 @@
+{
+  "info": {
+    "name": "VISRTX_VOLUME_PRINCIPLED",
+    "type": "extension",
+    "dependencies": [
+      "anari_core_1_0"
+    ]
+  },
+  "objects": [
+    {
+      "type": "ANARI_VOLUME",
+      "name": "principled",
+      "description": "Isotropic, non-emitting participating medium driven by a scalar density field",
+      "parameters": [
+        {
+          "name": "density.field",
+          "types": [
+            "ANARI_SPATIAL_FIELD"
+          ],
+          "tags": [
+            "required"
+          ],
+          "description": "Same-device scalar density field"
+        },
+        {
+          "name": "density",
+          "types": [
+            "ANARI_FLOAT32"
+          ],
+          "tags": [],
+          "default": 1,
+          "minimum": 0,
+          "description": "Extinction per unit density per unit world distance"
+        },
+        {
+          "name": "scattering",
+          "types": [
+            "ANARI_FLOAT32_VEC3"
+          ],
+          "tags": [],
+          "default": [
+            1,
+            1,
+            1
+          ],
+          "minimum": [
+            0,
+            0,
+            0
+          ],
+          "maximum": [
+            1,
+            1,
+            1
+          ],
+          "description": "Constant RGB single-scattering albedo"
+        },
+        {
+          "name": "visible",
+          "types": [
+            "ANARI_BOOL"
+          ],
+          "tags": [],
+          "default": true,
+          "description": "Volume visibility"
+        },
+        {
+          "name": "id",
+          "types": [
+            "ANARI_UINT32"
+          ],
+          "tags": [],
+          "description": "Application object ID"
+        },
+        {
+          "name": "name",
+          "types": [
+            "ANARI_STRING"
+          ],
+          "tags": [],
+          "description": "Optional object name"
+        }
+      ]
+    }
+  ]
+}

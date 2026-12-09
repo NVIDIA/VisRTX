@@ -56,6 +56,7 @@
       "khr_spatial_field_structured_regular",
       "khr_spatial_field_structured_regular_cell_centered",
       "khr_volume_transfer_function1d",
+      "visrtx_volume_principled",
       "nv_array_cuda",
       "nv_frame_buffers_cuda",
       "visrtx_camera_ray_buffer",

@@ -27,6 +27,17 @@
 
 namespace visrtx {
 
+bool hasConservativeCustomValueRanges()
+{
+#if defined(VISRTX_CUSTOM_SAMPLERS_HEADER)                                     \
+    && (defined(VISRTX_CUSTOM_VALUE_RANGE_DISPATCH)                            \
+        || defined(VISRTX_CUSTOM_GLOBAL_VALUE_RANGE_DISPATCH))
+  return true;
+#else
+  return false;
+#endif
+}
+
 #ifdef VISRTX_CUSTOM_SAMPLERS_HEADER
 
 namespace {

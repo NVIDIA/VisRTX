@@ -50,6 +50,10 @@ struct Volume : public RegisteredObject<VolumeGPUData>
   static Volume *createInstance(std::string_view subtype, DeviceGlobalState *d);
 
  protected:
+  // PCG's shortest optical flight is -log(1 - 2^-24) >= 2^-24.
+  // At or below this physical rate the step stays normal even with GPU FTZ.
+  static constexpr float MAX_TRACKABLE_EXTINCTION = 0x1p102f;
+
   VolumeGPUData gpuData() const override;
 
  private:

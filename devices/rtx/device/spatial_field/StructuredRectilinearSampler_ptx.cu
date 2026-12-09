@@ -47,7 +47,7 @@ __direct_callable__sampleDistanceStructuredRectilinear(ScreenSample *ss,
     vec3 *normal)
 {
   const auto &field =
-      getSpatialFieldData(*ss->frameData, hit->volume->data.tf1d.field);
+      getSpatialFieldData(*ss->frameData, hit->volume->field);
   SamplerStateBox<StructuredRectilinearSamplerState> stateBox;
   auto &samplerState = stateBox.state;
   initStructuredRectilinearSampler(samplerState, &field);
@@ -65,7 +65,7 @@ __direct_callable__ratioTrackTransmittanceStructuredRectilinear(
     ScreenSample *ss, const VolumeHit *hit, vec3 *attenuation)
 {
   const auto &field =
-      getSpatialFieldData(*ss->frameData, hit->volume->data.tf1d.field);
+      getSpatialFieldData(*ss->frameData, hit->volume->field);
   SamplerStateBox<StructuredRectilinearSamplerState> stateBox;
   auto &samplerState = stateBox.state;
   initStructuredRectilinearSampler(samplerState, &field);
@@ -79,7 +79,7 @@ VISRTX_CALLABLE float __direct_callable__rayMarchVolumeStructuredRectilinear(
     VolumeMarch *march)
 {
   const auto &field =
-      getSpatialFieldData(*ss->frameData, hit->volume->data.tf1d.field);
+      getSpatialFieldData(*ss->frameData, hit->volume->field);
   SamplerStateBox<StructuredRectilinearSamplerState> stateBox;
   auto &samplerState = stateBox.state;
   initStructuredRectilinearSampler(samplerState, &field);

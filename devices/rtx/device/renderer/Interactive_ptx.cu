@@ -229,25 +229,9 @@ struct InteractiveShadingPolicy
         addLightContribution(i, 1.0f);
     } else {
       const int numPicks = maxSampled;
-      // A zero total Pick Power (every light dark) leaves the CDF unnormalized;
-      // fall back to a uniform pick to avoid a divide-by-zero, matching
-      // Quality.
-      const bool haveCdf = world.totalLightPower > 0.0f;
       for (int s = 0; s < numPicks; s++) {
-        const float u = pcg_uniform(&ss.rs);
-        size_t idx;
         float pPick;
-        if (haveCdf) {
-          idx = glm::min(size_t(detail::inverseSampleCDF(
-                             world.lightPickCdf, int(numLights), u)),
-              numLights - 1);
-          // Precomputed per-slot mass (power_i/total). Read raw: this pick pool
-          // has no ambient stratum, unlike Quality's instancePickProbability.
-          pPick = world.lightPickDelta[idx];
-        } else {
-          idx = glm::min(size_t(u * float(numLights)), numLights - 1);
-          pPick = 1.0f / float(numLights);
-        }
+        const size_t idx = pickSurfacePhysicalLight(ss, pPick);
         if (pPick > 0.0f)
           addLightContribution(idx, 1.0f / (float(numPicks) * pPick));
       }
@@ -391,7 +375,7 @@ VISRTX_GLOBAL void __anyhit__shadow()
     SurfaceHit hit;
     ray::populateSurfaceHit(hit);
 
-    auto &transmittance = ray::rayData<vec3>();
+    auto &transmittance = ray::rayData<SurfaceShadow>().transmittance;
 
     // Fully opaque material: skip the init/opacity callable chain.
     if (hit.material->isFullyOpaque) {

@@ -646,13 +646,13 @@ struct SpatialFieldGPUData
 enum class VolumeType
 {
   TF1D,
+  PRINCIPLED,
   UNKNOWN
 };
 
 struct TF1DVolumeGPUData
 {
   float2 *opacityBounds{nullptr}; // Per-cell opacity: .x = min, .y = max
-  DeviceObjectIndex field;
   cudaTextureObject_t tfTex{};
   box1 valueRange;
   float oneOverUnitDistance;
@@ -662,15 +662,37 @@ struct TF1DVolumeGPUData
 
 struct VolumeGPUData
 {
-  VolumeType type{VolumeType::TF1D};
+  VolumeType type{VolumeType::UNKNOWN};
+  DeviceObjectIndex field{-1};
   union
   {
     TF1DVolumeGPUData tf1d{};
+    struct
+    {
+      vec3 scattering;
+      float density;
+      // Negative: use per-cell field bounds. Otherwise this bounds all cells.
+      float globalDensityMax;
+    } principled;
   } data;
   float stepSize;
   box3 bounds;
   uint32_t id;
 };
+
+enum class VolumeEvent { None, Appearance, Scatter };
+
+VISRTX_HOST_DEVICE VolumeEvent volumeEvent(const VolumeGPUData &volume)
+{
+  switch (volume.type) {
+  case VolumeType::TF1D:
+    return VolumeEvent::Appearance;
+  case VolumeType::PRINCIPLED:
+    return VolumeEvent::Scatter;
+  default:
+    return VolumeEvent::None;
+  }
+}
 
 // Lights //
 
@@ -839,6 +861,8 @@ struct InstanceLightGPUData
   // emission against the REAL instance (instance-uniform attributes resolve
   // like the path-hit deposit). -1 for authored/HDRI lights.
   DeviceObjectIndex surfaceInstanceIndex = -1;
+  // Synthesizing Surface registry slot, not its (non-unique) ANARI id.
+  DeviceObjectIndex emitterSurface = -1;
   // Does this instance have an entry in the light-proxy BLAS (ADR 0009)? An
   // area light can be skipped -- a degenerate rect, a ring whose inner radius
   // swallows it, an empty AABB -- and then no BSDF continuation can ever hit
@@ -896,10 +920,10 @@ struct WorldGPUData
   // Double so a dim light's mass (below float epsilon of the total) survives the
   // adjacent-difference of two ≈1.0 CDF values — else it is unselectable while
   // the hit-side pNee is still positive, biasing the deposit's MIS weight. (The
-  // 24-bit pick sample floors selection at ~2^-24 regardless; the double CDF only
-  // widens which dim slots the differencing can resolve, not which are reachable.)
+  // surface pick still has a 24-bit draw grid. The medium pick counts actual
+  // 32-bit power-bin draws and mixes in uniform instance selection.)
   const double *lightPickCdf;
-  // Per-slot discrete pick probability power_i/total (length numLightInstances),
+  // Surface pick: per-slot power_i/total (length numLightInstances),
   // precomputed host-side. Read this directly instead of differencing adjacent
   // lightPickCdf entries: a standalone float represents a selected dim light's
   // mass accurately, where the adjacent-difference of two ≈1.0 values would not.
