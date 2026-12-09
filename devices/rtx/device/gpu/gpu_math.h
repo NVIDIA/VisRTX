@@ -169,13 +169,25 @@ VISRTX_DEVICE bool SurfaceHit::isLightProxy() const
   return lightProxyIndex != ~0u;
 }
 
-// Per-segment field callable inputs and outputs.
+// One position proposal on a clipped world-distance interval. Weight is
+// camera transmittance * scattering coefficient / position PDF. The renderer
+// completes the estimator with light sampling, HG phase and shadow visibility.
+struct VolumeScatterSample
+{
+  float t{0.f};
+  float anisotropy{0.f};
+  vec3 weight{0.f};
+};
+
+// Per-segment field callable inputs/outputs. Only a camera radiance pass
+// requests a position proposal; shadow marches cannot create connections.
 struct VolumeMarch
 {
   float opacity;
   float invSamplingRate;
   vec3 *albedo{nullptr};
   vec3 *normal{nullptr};
+  VolumeScatterSample *scatter{nullptr};
   // In/out throughput on HDR volume-source paths. Coverage can round to one
   // while a bright source still contributes appreciable radiance.
   float *transmittance{nullptr};

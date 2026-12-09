@@ -57,15 +57,6 @@ VISRTX_DEVICE float surfaceShadowOpacity(ScreenSample &ss, const Ray &r)
   return a;
 }
 
-// Volume SHADOW ray opacity. Same payload convention as surfaceShadowOpacity.
-VISRTX_DEVICE float volumeShadowOpacity(ScreenSample &ss, const Ray &r)
-{
-  float a = 0.0f;
-  intersectVolume(
-      ss, r, RayType::SHADOW, &a, OPTIX_RAY_FLAG_DISABLE_CLOSESTHIT);
-  return a;
-}
-
 // Templated rendering loop
 // ShadingPolicy must implement:
 //   static VISRTX_DEVICE vec3 shadeSurface(
@@ -83,9 +74,9 @@ VISRTX_DEVICE float volumeShadowOpacity(ScreenSample &ss, const Ray &r)
 //   static VISRTX_DEVICE constexpr bool appliesFog()
 // saying whether camera-visible surfaces are depth-cued (VISRTX_RENDERER_FOG).
 // Diagnostic policies return false and compile the fog lookups out.
-template <typename ShadingPolicy, bool Interactive = false>
+template <typename ShadingPolicy, typename Scatter = std::nullptr_t>
 VISRTX_DEVICE void renderPixel(
-    FrameGPUData &frameData, ScreenSample ss)
+    FrameGPUData &frameData, ScreenSample ss, Scatter scatter = nullptr)
 {
   auto &rendererParams = frameData.renderer;
 
@@ -131,7 +122,7 @@ VISRTX_DEVICE void renderPixel(
     const vec3 FALLBACK_NORMAL(0.f, 0.f, 0.f);
 
     // TF appearance can be HDR, independent of the scene's light sources.
-    const bool trackVolumeT = Interactive
+    const bool trackVolumeT = !std::is_same_v<Scatter, std::nullptr_t>
         && frameData.world.numVolumeInstances != 0;
     while (trackVolumeT ? glm::any(glm::greaterThan(remainingT, vec3(0.f)))
                         : luminance(remainingT) > 1.f - OPACITY_THRESHOLD) {
@@ -167,8 +158,10 @@ VISRTX_DEVICE void renderPixel(
           trackVolumeT ? &volumeT : nullptr,
           volObjID,
           volInstID,
-          &volumeNormal);
+          &volumeNormal,
+          scatter);
 
+      outputColor += remainingT * volumeColors.radiance;
       outputColor += remainingT * volumeColors.appearance;
 
       bool volumeHit = volumeDepth < hitDist;

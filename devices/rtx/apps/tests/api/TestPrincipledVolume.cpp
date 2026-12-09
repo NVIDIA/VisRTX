@@ -185,7 +185,6 @@ int testTransport(anari::Device d)
   }
   transmission("finite density restored", .135335f);
   checkValidity("restored finite samples", true);
-
   // Unit maximum field value: the scale is the tracking rate itself.
   constexpr float limit = 0x1p102f;
   scale(std::nextafter(limit, std::numeric_limits<float>::max()));
@@ -340,5 +339,6 @@ int main()
   failures += testDirectPhase(d, "quality");
   failures += testContinuation(d);
   failures += testPreview(d);
+  failures += testDirectPhase(d, "interactive");
   return failures ? 1 : 0;
 }

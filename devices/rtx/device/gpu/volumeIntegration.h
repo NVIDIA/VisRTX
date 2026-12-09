@@ -110,6 +110,7 @@ struct VolumeMarchColors
 {
   vec3 appearance{0.f};
   vec3 scatteringAlbedo{0.f};
+  vec3 radiance{0.f};
 };
 
 // ---------------------------------------------------------------------------
@@ -118,7 +119,7 @@ struct VolumeMarchColors
 // goes through the wrappers above.
 // ---------------------------------------------------------------------------
 
-template <typename RAY_TYPE>
+template <typename RAY_TYPE, typename Scatter>
 VISRTX_DEVICE float rayMarchAllVolumes(ScreenSample &ss,
     Ray ray,
     RAY_TYPE type,
@@ -129,7 +130,8 @@ VISRTX_DEVICE float rayMarchAllVolumes(ScreenSample &ss,
     float *transmittance,
     uint32_t &objID,
     uint32_t &instID,
-    vec3 *normal)
+    vec3 *normal,
+    Scatter shadeScatter)
 {
   VolumeHit hit;
   ray.t.upper = tfar;
@@ -156,10 +158,20 @@ VISRTX_DEVICE float rayMarchAllVolumes(ScreenSample &ss,
     march.albedo = physical ? &colors.scatteringAlbedo : &colors.appearance;
     march.normal = normal ? &thisNormal : nullptr;
     march.transmittance = transmittance;
+    VolumeScatterSample sample;
+    if constexpr (!std::is_same_v<Scatter, std::nullptr_t>) {
+      if (physical && shadeScatter.enabled())
+        march.scatter = &sample;
+    }
     const float thisDepth = rayMarchVolume(ss, hit, march);
     if (physical && !transmittance)
       scatterCoverage += march.opacity - opacity;
     opacity = march.opacity;
+    if constexpr (!std::is_same_v<Scatter, std::nullptr_t>) {
+      if (march.scatter && glm::any(glm::greaterThan(sample.weight, vec3(0.f))))
+        colors.radiance += shadeScatter(ss, ray, sample);
+    }
+
     // Track closest intersection depth
     if (thisDepth < depth) {
       depth = thisDepth;

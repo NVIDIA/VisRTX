@@ -41,6 +41,7 @@
 #include "gpu/sampleLight.h"
 #include "gpu/shadingState.h"
 #include "gpu/shading_api.h"
+#include "gpu/volumePhase.h"
 
 // glm
 #include <glm/common.hpp>
@@ -62,6 +63,55 @@ static VISRTX_DEVICE float surfaceShadowOcclusion(
 {
   return 1.0f - luminance(surfaceShadowTransmittance(ss, r));
 }
+
+// Ordinary light shadows retain the preview's opacity/early-out policy.
+// Bounded volume-light connections instead multiply transmission along the
+// same trace, without ever reconstructing it from coverage.
+struct VolumeShadow
+{
+  float opacity{0.f};
+  float T{1.f};
+};
+
+static VISRTX_DEVICE float interactiveVolumeShadowT(
+    ScreenSample &ss, const Ray &r, bool preserveTransmittance = false)
+{
+  VolumeShadow shadow;
+  traceVolumeShadow(ss, r, shadow, preserveTransmittance);
+  return preserveTransmittance ? shadow.T : 1.f - shadow.opacity;
+}
+
+struct SingleScatterLighting
+{
+  static VISRTX_DEVICE bool enabled()
+  {
+    return hasMediumIncidentLight(frameData);
+  }
+
+  VISRTX_DEVICE vec3 operator()(ScreenSample &ss,
+      const Ray &ray,
+      const VolumeScatterSample &point) const
+  {
+    const vec3 origin = ray.org + ray.dir * point.t;
+    const auto [ls, source] = sampleMediumLight(ss, origin);
+    const float pdf = ls.pdf;
+    if (!(pdf > 0.f && ls.dist > 0.f)
+        || !glm::any(glm::greaterThan(ls.radiance, vec3(0.f))))
+      return vec3(0.f);
+    const vec3 dir = normalize(ls.dir);
+    const float phase = evaluatePhase(point.anisotropy, dot(ray.dir, dir));
+    // Both traversables see the full connection. Exclude the sampled mesh
+    // endpoint by identity, so nearby blockers still cast a shadow.
+    const Ray shadow = {origin, dir, {0.f, ls.dist}};
+    const vec3 visibility =
+        surfaceShadowTransmittance(ss, shadow, source, ls.emitterPrim);
+    if (!glm::any(glm::greaterThan(visibility, vec3(0.f))))
+      return vec3(0.f);
+    const float mediumT =
+        interactiveVolumeShadowT(ss, shadow, /*preserveTransmittance=*/true);
+    return point.weight * ls.radiance * visibility * (phase * mediumT / pdf);
+  }
+};
 
 // Interactive shading policy for templated rendering loop //////////////////
 
@@ -170,7 +220,7 @@ struct InteractiveShadingPolicy
       const vec3 surfaceTransmittance =
           surfaceShadowTransmittance(ss, shadowRay);
       const float volumeTransmittance =
-          1.0f - volumeShadowOpacity(ss, shadowRay);
+          interactiveVolumeShadowT(ss, shadowRay);
       const vec3 attenuation = surfaceTransmittance * volumeTransmittance;
 
       if (glm::all(
@@ -265,7 +315,7 @@ struct InteractiveShadingPolicy
                 {hit.epsilon, std::numeric_limits<float>::max()},
             };
             const vec3 attenuation = surfaceShadowTransmittance(ss, shadowRay)
-                * (1.0f - volumeShadowOpacity(ss, shadowRay));
+                * interactiveVolumeShadowT(ss, shadowRay);
             contrib += contribC * attenuation;
           }
         }
@@ -372,10 +422,19 @@ VISRTX_GLOBAL void __anyhit__shadow()
 
   if (ray::isIntersectingSurfaces()) {
     ray::cullCutPlane();
+    auto &shadow = ray::rayData<SurfaceShadow>();
+    if (shadow.target && shadow.targetPrim == ray::primID()
+        && shadow.target->surfaceInstanceIndex
+            == DeviceObjectIndex(ray::instID())
+        && frameData.world.surfaceInstances[ray::instID()]
+                .surfaces[ray::objID()]
+            == shadow.target->emitterSurface) {
+      optixIgnoreIntersection();
+      return;
+    }
     SurfaceHit hit;
     ray::populateSurfaceHit(hit);
-
-    auto &transmittance = ray::rayData<SurfaceShadow>().transmittance;
+    auto &transmittance = shadow.transmittance;
 
     // Fully opaque material: skip the init/opacity callable chain.
     if (hit.material->isFullyOpaque) {
@@ -397,17 +456,18 @@ VISRTX_GLOBAL void __anyhit__shadow()
     else
       optixIgnoreIntersection();
   } else {
-    // Volume shadows are a separate trace with a scalar float payload
-    // (volumeShadowOpacity); not interchangeable with the vec3 surface payload
-    // above. See gpu/renderer/shadowTransmittance.h.
-    auto &attenuation = ray::rayData<float>();
+    auto &shadow = ray::rayData<VolumeShadow>();
+    auto &ss = ray::screenSample();
     VolumeHit hit;
     ray::populateVolumeHit(hit);
-    VolumeMarch march{attenuation,
+    VolumeMarch march{shadow.opacity,
         rendererParams.interactive.inverseVolumeSamplingRateShadows};
-    rayMarchVolume(ray::screenSample(), hit, march);
-    attenuation = march.opacity;
-    if (attenuation < OPACITY_THRESHOLD)
+    if (ss.preserveVolumeTransmittance)
+      march.transmittance = &shadow.T;
+    rayMarchVolume(ss, hit, march);
+    shadow.opacity = march.opacity;
+    if (march.transmittance ? shadow.T > 0.f
+                            : shadow.opacity < OPACITY_THRESHOLD)
       optixIgnoreIntersection();
   }
 }
@@ -447,7 +507,7 @@ VISRTX_GLOBAL void __raygen__()
   if (pixelOutOfFrame(ss.pixel, frameData.fb))
     return;
 
-  renderPixel<InteractiveShadingPolicy, true>(frameData, ss);
+  renderPixel<InteractiveShadingPolicy>(frameData, ss, SingleScatterLighting{});
 }
 
 } // namespace visrtx
