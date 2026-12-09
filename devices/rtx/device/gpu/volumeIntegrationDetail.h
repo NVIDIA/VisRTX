@@ -192,7 +192,6 @@ VISRTX_DEVICE  float woodcockSampleDistance(ScreenSample &ss,
     State &samplerState,
     const SpatialFieldGPUData &field,
     vec3 &albedo,
-    float &extinction,
     bool &didScatter,
     vec3 *normal)
 {
@@ -200,7 +199,6 @@ VISRTX_DEVICE  float woodcockSampleDistance(ScreenSample &ss,
   auto &svv = volume.data.tf1d;
 
   albedo = vec3(0.f);
-  extinction = 0.f;
   didScatter = false;
   if (normal)
     *normal = vec3(0.f);
@@ -256,7 +254,6 @@ VISRTX_DEVICE  float woodcockSampleDistance(ScreenSample &ss,
         const float σ_r_p = fmaxf(0.f, σ_t_p - σ_min);
         if (σ_r_p * invSigmaResidual > pcg_uniform(&ss.rs)) {
           albedo = vec3(co);
-          extinction = σ_t_p;
           didScatter = true;
           scatterPos = p;
           scatterT = t;
@@ -273,10 +270,7 @@ VISRTX_DEVICE  float woodcockSampleDistance(ScreenSample &ss,
       const float s = sampleValue(samplerState, field, p);
       if (!glm::isnan(s)) {
         const vec4 co = classifySample(volume, s);
-        const float σ_t_p =
-            opacityToExtinction(co.w, svv.oneOverUnitDistance);
         albedo = vec3(co);
-        extinction = σ_t_p;
         didScatter = true;
         scatterPos = p;
         scatterT = t_control;
@@ -381,51 +375,52 @@ VISRTX_DEVICE  void woodcockRatioTrackTransmittance(ScreenSample &ss,
 // `maxOpacity` is used only as an empty-cell flag, never as a majorant for
 // null-collision sampling.
 template <typename State>
-VISRTX_DEVICE  float latticeRayMarchVolume(ScreenSample &ss,
+VISRTX_DEVICE float latticeRayMarchVolume(ScreenSample &ss,
     const VolumeHit &hit,
     State &samplerState,
     const SpatialFieldGPUData &field,
-    vec3 *color,
-    vec3 *normal,
-    float &opacity,
-    float invSamplingRate)
+    VolumeMarch &march)
 {
   const auto &volume = *hit.volume;
-  auto &svv = volume.data.tf1d;
 
   // The local ray direction accounts for instance scaling transformation,
   // meaning it's not a unit vector. We use that to compensate step size.
   const float localDirLen = glm::length(hit.localRay.dir);
-  const float localStep = volume.stepSize * invSamplingRate;
+  const float localStep = volume.stepSize * march.invSamplingRate;
   if (localStep <= 0.f || localDirLen <= 0.f)
     return std::numeric_limits<float>::max();
-  const float dt = localStep / localDirLen;
-  const float exponent = dt * svv.oneOverUnitDistance;
+  float dt = localStep / localDirLen;
+  if (!(dt > 0.f) || !isfinite(dt))
+    return std::numeric_limits<float>::max();
 
-  const Ray objRay = hit.localRay;
+  Ray objRay = hit.localRay;
   if (!(objRay.t.lower < objRay.t.upper))
     return std::numeric_limits<float>::max();
 
   float depth = std::numeric_limits<float>::max();
 
   constexpr float MIN_OPACITY_THRESHOLD = 1e-2f;
-  // Early-out once the segment is effectively opaque. Kept moderately high so
-  // the residual transmittance zeroed below is genuinely negligible.
-  constexpr float MAX_OPACITY_THRESHOLD = 0.999f;
+  constexpr float MAX_OPACITY_THRESHOLD = .999f;
 
   // Single stratified jitter at the segment start.
   const float jitter =
       pcg_uniform(&ss.rs) * fminf(dt, objRay.t.upper - objRay.t.lower);
   float nextSampleT = objRay.t.lower + jitter;
-
+  float &opacity = march.opacity;
+  const float entryOpacity = opacity;
+  const float entryT =
+      march.transmittance ? *march.transmittance : 1.f - opacity;
+  float tau = 0.f;
+  auto opaque = [&]() {
+    return march.transmittance ? *march.transmittance == 0.f
+                               : opacity >= MAX_OPACITY_THRESHOLD;
+  };
   GridTraversal trav(objRay, field.grid.dims, field.grid.objectBounds);
   while (trav.valid()) {
-    if (opacity >= MAX_OPACITY_THRESHOLD)
+    if (opaque())
       break;
 
-    const float2 bounds = __ldg(&svv.opacityBounds[trav.cellIndex]);
-    const float maxOpacity = bounds.y;
-    if (maxOpacity <= 0.f) {
+    if (__ldg(&volume.data.tf1d.opacityBounds[trav.cellIndex]).y <= 0.f) {
       trav.next();
       continue;
     }
@@ -438,20 +433,31 @@ VISRTX_DEVICE  float latticeRayMarchVolume(ScreenSample &ss,
     }
 
     while (nextSampleT < trav.tExit) {
-      if (opacity >= MAX_OPACITY_THRESHOLD)
+      if (opaque())
         break;
       const vec3 p = objRay.org + objRay.dir * nextSampleT;
 
       const float s = sampleValue(samplerState, field, p);
       if (!glm::isnan(s)) {
         const vec4 co = classifySample(volume, s);
-
-        const float stepAlpha = 1.0f - glm::pow(1.0f - co.w, exponent);
+        const float exponent = dt * volume.data.tf1d.oneOverUnitDistance;
+        const float stepTau =
+            march.transmittance && exponent > 0.f ? -log1pf(-co.w) * exponent : 0.f;
+        const float stepAlpha = march.transmittance
+            ? -expm1f(-stepTau)
+            : 1.f - glm::pow(1.f - co.w, exponent);
+        const float T =
+            march.transmittance ? *march.transmittance : 1.f - opacity;
+        if (march.transmittance) {
+          // Integrate optical depth independently of rounded step/total
+          // coverage. In particular, tiny steps must not each round T to 1.
+          tau += stepTau;
+          *march.transmittance = entryT * expf(-tau);
+        }
         if (stepAlpha > 0.0f) {
-          const float weight = (1.0f - opacity);
-          if (color)
-            *color += weight * stepAlpha * vec3(co);
-          opacity += weight * stepAlpha;
+          if (march.albedo)
+            *march.albedo += T * (stepAlpha * vec3(co));
+          opacity += (1.f - opacity) * stepAlpha;
 
           if (opacity > MIN_OPACITY_THRESHOLD
               && depth == std::numeric_limits<float>::max())
@@ -459,24 +465,30 @@ VISRTX_DEVICE  float latticeRayMarchVolume(ScreenSample &ss,
         }
       }
 
-      nextSampleT += dt;
+      const float next = nextSampleT + dt;
+      if (!(next > nextSampleT))
+        goto finishMarch;
+      nextSampleT = next;
     }
     trav.next();
   }
 
-  // The early-out treats the segment as opaque, but front-to-back compositing
-  // leaves a small residual transmittance (1 - opacity). Against a low-dynamic-
-  // range background it's invisible; against an HDR background (bright sky, sun)
-  // even ~0.1% leaks visibly and makes the volume look more transparent than it
-  // should be.
-  if (opacity >= MAX_OPACITY_THRESHOLD)
-    opacity = 1.0f;
+finishMarch:
+  if (march.transmittance) {
+    // Resolve coverage from the integrated interval: tiny step increments
+    // can stall near one, while 1 - exp(-tau) loses faint intervals entirely.
+    opacity = entryOpacity + (1.f - entryOpacity) * -expm1f(-tau);
+  } else if (opacity >= MAX_OPACITY_THRESHOLD) {
+    // The legacy preview stopped marching: don't leak this early-out's
+    // artificial residual through a supposedly opaque segment.
+    opacity = 1.f;
+  }
 
-  if (normal) {
-    *normal = vec3(0.f);
+  if (march.normal) {
+    *march.normal = vec3(0.f);
     if (depth < std::numeric_limits<float>::max()) {
       const vec3 p = objRay.org + objRay.dir * depth;
-      *normal = computeWorldNormal(
+      *march.normal = computeWorldNormal(
           samplerState, field, p, hit.instance->worldToObject);
     }
   }

@@ -82,6 +82,7 @@ target_include_directories(TestSampleAddressing PRIVATE
 target_link_libraries(TestSampleAddressing PRIVATE CUDA::cudart)
 set_tests_properties(TestSampleAddressing PROPERTIES TIMEOUT 120)
 make_test(TestVolumeIntervals)
+make_test(TestTf1DQualityAppearance)
 make_test(TestPowerLightPickEnv)
 make_test(TestEmissiveGeometryLight)
 add_executable(BenchmarkCudaOrdering BenchmarkCudaOrdering.cu)

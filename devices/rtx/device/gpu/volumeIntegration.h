@@ -47,7 +47,9 @@
 
 // optix
 #include <optix_device.h>
+#include <cstddef>
 #include <limits>
+#include <type_traits>
 
 namespace visrtx {
 
@@ -67,7 +69,6 @@ VISRTX_DEVICE const SpatialFieldGPUData &getSpatialFieldData(
 VISRTX_DEVICE float sampleDistanceVolume(ScreenSample &ss,
     const VolumeHit &hit,
     vec3 &albedo,
-    float &extinction,
     bool &didScatter,
     vec3 *normal = nullptr)
 {
@@ -78,7 +79,6 @@ VISRTX_DEVICE float sampleDistanceVolume(ScreenSample &ss,
       &ss,
       &hit,
       &albedo,
-      &extinction,
       &didScatter,
       normal);
 }
@@ -95,39 +95,13 @@ VISRTX_DEVICE void ratioTrackTransmittanceVolume(
       &attenuation);
 }
 
-VISRTX_DEVICE float rayMarchVolume(ScreenSample &ss,
-    const VolumeHit &hit,
-    float &opacity,
-    float invSamplingRate)
+VISRTX_DEVICE float rayMarchVolume(
+    ScreenSample &ss, const VolumeHit &hit, VolumeMarch &march)
 {
-  const auto &field =
-      getSpatialFieldData(*ss.frameData, hit.volume->data.tf1d.field);
+  const auto &field = getSpatialFieldData(*ss.frameData, hit.volume->data.tf1d.field);
   return optixDirectCall<float>(uint32_t(field.samplerCallableIndex)
           + uint32_t(SpatialFieldSamplerEntryPoints::RayMarchVolume),
-      &ss,
-      &hit,
-      (vec3 *)nullptr,
-      (vec3 *)nullptr,
-      &opacity,
-      invSamplingRate);
-}
-
-VISRTX_DEVICE float rayMarchVolume(ScreenSample &ss,
-    const VolumeHit &hit,
-    vec3 &color,
-    float &opacity,
-    float invSamplingRate)
-{
-  const auto &field =
-      getSpatialFieldData(*ss.frameData, hit.volume->data.tf1d.field);
-  return optixDirectCall<float>(uint32_t(field.samplerCallableIndex)
-          + uint32_t(SpatialFieldSamplerEntryPoints::RayMarchVolume),
-      &ss,
-      &hit,
-      &color,
-      (vec3 *)nullptr,
-      &opacity,
-      invSamplingRate);
+      &ss, &hit, &march);
 }
 
 // ---------------------------------------------------------------------------
@@ -144,9 +118,10 @@ VISRTX_DEVICE float rayMarchAllVolumes(ScreenSample &ss,
     float invSamplingRate,
     vec3 &color,
     float &opacity,
+    float *transmittance,
     uint32_t &objID,
     uint32_t &instID,
-    vec3 *normal = nullptr)
+    vec3 *normal)
 {
   VolumeHit hit;
   ray.t.upper = tfar;
@@ -167,18 +142,12 @@ VISRTX_DEVICE float rayMarchAllVolumes(ScreenSample &ss,
 
     // Ray march through this volume segment
     vec3 thisNormal(0.f);
-    const auto &field =
-        getSpatialFieldData(*ss.frameData, hit.volume->data.tf1d.field);
-    float thisDepth =
-        optixDirectCall<float>(uint32_t(field.samplerCallableIndex)
-                + uint32_t(SpatialFieldSamplerEntryPoints::RayMarchVolume),
-            &ss,
-            &hit,
-            &color,
-            normal ? &thisNormal : (vec3 *)nullptr,
-            &opacity,
-            invSamplingRate);
-
+    VolumeMarch march{opacity, invSamplingRate};
+    march.albedo = &color;
+    march.normal = normal ? &thisNormal : nullptr;
+    march.transmittance = transmittance;
+    const float thisDepth = rayMarchVolume(ss, hit, march);
+    opacity = march.opacity;
     // Track closest intersection depth
     if (thisDepth < depth) {
       depth = thisDepth;
@@ -193,64 +162,54 @@ VISRTX_DEVICE float rayMarchAllVolumes(ScreenSample &ss,
     else
       break;
 
-  } while (opacity < OPACITY_THRESHOLD);
+  } while (transmittance ? *transmittance > 0.f : opacity < OPACITY_THRESHOLD);
 
+  // Only the legacy Fast/Debug preview gates TF transport on a first hit.
+  // Interactive returns the integrated appearance and coverage even on a miss.
+  if (!transmittance && !(depth < tfar)) {
+    color = vec3(0.f);
+    opacity = 0.f;
+  }
   return depth;
 }
 
+enum class VolumeEvent { None, TfAppearance };
+
+struct VolumeDistanceSample
+{
+  VolumeEvent event{VolumeEvent::None};
+  vec3 albedo{0.f}; // Color of the accepted TF sample.
+  float depth;
+  vec3 normal{0.f};
+  uint32_t objID{~0u};
+  uint32_t instID{~0u};
+};
+
 // Samples the first accepted Woodcock event across intersected volume segments.
 template <typename RAY_TYPE>
-VISRTX_DEVICE float sampleDistanceAllVolumes(ScreenSample &ss,
-    Ray ray,
-    RAY_TYPE type,
-    float tfar,
-    vec3 &albedo,
-    float &extinction,
-    bool &didScatter,
-    uint32_t &objID,
-    uint32_t &instID,
-    vec3 *normal = nullptr)
+VISRTX_DEVICE VolumeDistanceSample sampleDistanceAllVolumes(
+    ScreenSample &ss, Ray ray, RAY_TYPE type, bool needNormal)
 {
+  VolumeDistanceSample sample{};
+  sample.depth = ray.t.upper;
   VolumeHit hit;
-  ray.t.upper = tfar;
-  float depth = tfar;
-  albedo = vec3(0.f);
-  extinction = 0.f;
-  didScatter = false;
-  objID = ~0u;
-  instID = ~0u;
-  if (normal)
-    *normal = vec3(0.f);
-
   while (true) {
     hit.foundHit = false;
     intersectVolume(ss, ray, type, &hit);
     if (!hit.foundHit)
       break;
-    hit.localRay.t.upper = glm::min(tfar, hit.localRay.t.upper);
-    vec3 alb(0.f);
-    vec3 norm(0.f);
-    float ext = 0.f;
-    bool segmentDidScatter = false;
-    const auto &fld =
-        getSpatialFieldData(*ss.frameData, hit.volume->data.tf1d.field);
-    float d = optixDirectCall<float>(uint32_t(fld.samplerCallableIndex)
-            + uint32_t(SpatialFieldSamplerEntryPoints::SampleDistance),
-        &ss,
-        &hit,
-        &alb,
-        &ext,
-        &segmentDidScatter,
-        normal ? &norm : (vec3 *)nullptr);
-    if (segmentDidScatter) {
-      depth = d;
-      albedo = alb;
-      extinction = ext;
-      didScatter = true;
-      objID = hit.volume->id;
-      instID = hit.instance->id;
-      if (normal)
-        *normal = norm;
+    hit.localRay.t.upper = glm::min(ray.t.upper, hit.localRay.t.upper);
+    bool didScatter = false;
+    const float depth = sampleDistanceVolume(ss,
+        hit,
+        sample.albedo,
+        didScatter,
+        needNormal ? &sample.normal : nullptr);
+    if (didScatter) {
+      sample.depth = depth;
+      sample.event = VolumeEvent::TfAppearance;
+      sample.objID = hit.volume->id;
+      sample.instID = hit.instance->id;
       break;
     }
 
@@ -260,7 +219,7 @@ VISRTX_DEVICE float sampleDistanceAllVolumes(ScreenSample &ss,
       break;
   }
 
-  return depth;
+  return sample;
 }
 
 } // namespace visrtx

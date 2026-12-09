@@ -39,6 +39,8 @@ int testShadows(anari::Device d, const char *type)
   // The camera sees a tilted receiver before the field. A directional light
   // reaches its front face through the off-axis Volume, isolating shadow
   // integration from primary volume compositing.
+  anari::setParameter(d, scene.volume, "color", Vec3{1, 0, 0});
+  anari::commitParameters(d, scene.volume);
   auto geometry = anari::newObject<anari::Geometry>(d, "quad");
   const ObjectOwner geometryOwner(d, geometry);
   const std::array<Vec3, 4> positions{Vec3{-2.f, -2.f, -7.f},
@@ -83,6 +85,9 @@ int testShadows(anari::Device d, const char *type)
       std::string(type) == "quality");
   double fullMean = 0., cropMean = 0.;
   for (unsigned p = 0; p < crop.color.size(); ++p) {
+    for (unsigned c = 1; c < 3; ++c)
+      failures += std::abs(full.color[p][0] - full.color[p][c]) > 1e-5f
+          || std::abs(crop.color[p][0] - crop.color[p][c]) > 1e-5f;
     fullMean += full.color[p][0] / crop.color.size();
     cropMean += crop.color[p][0] / crop.color.size();
   }

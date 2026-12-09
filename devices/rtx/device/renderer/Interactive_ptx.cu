@@ -419,10 +419,10 @@ VISRTX_GLOBAL void __anyhit__shadow()
     auto &attenuation = ray::rayData<float>();
     VolumeHit hit;
     ray::populateVolumeHit(hit);
-    rayMarchVolume(ray::screenSample(),
-        hit,
-        attenuation,
-        rendererParams.interactive.inverseVolumeSamplingRateShadows);
+    VolumeMarch march{attenuation,
+        rendererParams.interactive.inverseVolumeSamplingRateShadows};
+    rayMarchVolume(ray::screenSample(), hit, march);
+    attenuation = march.opacity;
     if (attenuation < OPACITY_THRESHOLD)
       optixIgnoreIntersection();
   }
@@ -463,7 +463,7 @@ VISRTX_GLOBAL void __raygen__()
   if (pixelOutOfFrame(ss.pixel, frameData.fb))
     return;
 
-  renderPixel<InteractiveShadingPolicy>(frameData, ss);
+  renderPixel<InteractiveShadingPolicy, true>(frameData, ss);
 }
 
 } // namespace visrtx

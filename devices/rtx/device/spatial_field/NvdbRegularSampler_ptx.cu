@@ -50,12 +50,11 @@ using namespace visrtx;
       ScreenSample *ss,                                                       \
       const VolumeHit *hit,                                                   \
       vec3 *albedo,                                                           \
-      float *extinction,                                                      \
       bool *didScatter,                                                       \
       vec3 *normal)                                                           \
   {                                                                           \
     const auto &field = getSpatialFieldData(                                  \
-        *ss->frameData, hit->volume->data.tf1d.field);                        \
+        *ss->frameData, hit->volume->data.tf1d.field);                                  \
     SamplerStateBox<NvdbRegularSamplerState<ValueType>> stateBox;             \
     auto &samplerState = stateBox.state;                                      \
     initNvdbSampler(samplerState, &field);                                    \
@@ -64,7 +63,6 @@ using namespace visrtx;
         samplerState,                                                         \
         field,                                                                \
         *albedo,                                                              \
-        *extinction,                                                          \
         *didScatter,                                                          \
         normal);                                                              \
   }                                                                           \
@@ -73,7 +71,7 @@ using namespace visrtx;
       ScreenSample *ss, const VolumeHit *hit, vec3 *attenuation)              \
   {                                                                           \
     const auto &field = getSpatialFieldData(                                  \
-        *ss->frameData, hit->volume->data.tf1d.field);                        \
+        *ss->frameData, hit->volume->data.tf1d.field);                                  \
     SamplerStateBox<NvdbRegularSamplerState<ValueType>> stateBox;             \
     auto &samplerState = stateBox.state;                                      \
     initNvdbSampler(samplerState, &field);                                    \
@@ -84,24 +82,15 @@ using namespace visrtx;
   VISRTX_CALLABLE float __direct_callable__rayMarchVolume##Suffix(            \
       ScreenSample *ss,                                                       \
       const VolumeHit *hit,                                                   \
-      vec3 *color,                                                            \
-      vec3 *normal,                                                           \
-      float *opacity,                                                         \
-      float invSamplingRate)                                                  \
+      VolumeMarch *march)                                                     \
   {                                                                           \
     const auto &field = getSpatialFieldData(                                  \
-        *ss->frameData, hit->volume->data.tf1d.field);                        \
+        *ss->frameData, hit->volume->data.tf1d.field);                                  \
     SamplerStateBox<NvdbRegularSamplerState<ValueType>> stateBox;             \
     auto &samplerState = stateBox.state;                                      \
     initNvdbSampler(samplerState, &field);                                    \
-    return detail::latticeRayMarchVolume(*ss,                                 \
-        *hit,                                                                 \
-        samplerState,                                                         \
-        field,                                                                \
-        color,                                                                \
-        normal,                                                               \
-        *opacity,                                                             \
-        invSamplingRate);                                                     \
+    return detail::latticeRayMarchVolume(                                     \
+        *ss, *hit, samplerState, field, *march);                              \
   }
 
 VISRTX_DEFINE_NVDB_WOODCOCK_CALLABLES(NvdbFp4, nanovdb::Fp4)
