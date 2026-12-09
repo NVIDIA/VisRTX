@@ -1110,6 +1110,9 @@ struct ScreenSample
   // applyShadowRussianRoulette so dim-contribution shadow rays terminate
   // sooner. Default 1.0 = full-precision RR (current behaviour).
   float shadowContribWeight;
+  // Keep positive transmittance on a bounded volume-emitter connection;
+  // low T alone cannot rule out a bright source. Local to this trace.
+  bool preserveVolumeTransmittance{false};
 };
 
 } // namespace visrtx

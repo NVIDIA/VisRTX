@@ -1,6 +1,20 @@
 # Copyright (c) 2019-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: BSD-3-Clause
 
+add_executable(rtx_test_VolumeIntegration test_VolumeIntegration.cu)
+target_include_directories(rtx_test_VolumeIntegration PRIVATE
+  ${CMAKE_CURRENT_LIST_DIR}/../../../device
+  ${CMAKE_CURRENT_LIST_DIR}/../../../external/nanovdb/include
+  ${OptiX_ROOT_DIR}/include)
+target_link_libraries(rtx_test_VolumeIntegration PRIVATE
+  visrtx::glm anari::anari_headers CUDA::cudart)
+set_target_properties(rtx_test_VolumeIntegration PROPERTIES
+  CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
+target_compile_options(rtx_test_VolumeIntegration PRIVATE
+  --use_fast_math --expt-relaxed-constexpr)
+add_test(NAME rtx::VolumeIntegration COMMAND rtx_test_VolumeIntegration)
+set_tests_properties(rtx::VolumeIntegration PROPERTIES TIMEOUT 60)
+
 # GPU unit test using the same compiled RGB kernel as the device library.
 add_executable(rtx_test_RGBExpansion test_RGBExpansion.cpp
   $<TARGET_OBJECTS:visrtx_cuda_rgb_expansion>)

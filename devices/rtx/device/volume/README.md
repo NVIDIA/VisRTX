@@ -16,3 +16,9 @@ Even faint intervals that together cover at most 1% now contribute color and
 alpha and attenuate what is behind them. The 1% threshold is for first-hit
 AOVs (such as depth and object ID), not for radiance or coverage. A volume
 need not be a light source for this rule to apply.
+
+Quality sums residual free flights in world-ray units relative to the current
+cell entry. A positive FP32 flight can be smaller than one spacing of the
+accumulated FP32 distance. If FP32 addition would lose the entire flight,
+both distance sampling and shadow ratio tracking switch to an upward-rounded
+FP64 sum for the rest of that cell rather than discarding the candidate.
