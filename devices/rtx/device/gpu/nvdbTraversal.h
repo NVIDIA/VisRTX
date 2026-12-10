@@ -48,6 +48,59 @@ VISRTX_DEVICE bool nvdbRayFitsApron(const Ray &ray, const UniformGridData &g)
   return true;
 }
 
+// Prepay the field-dependent part of the volume-only FP32 certificate at
+// bake time. In one axis let M = |lo| + width + |org| + 2*|dir|*tEnd.
+// This bounds both the absolute ray and its entry-relative reconstruction.
+// Budget 32 eps*M for entry, projection and first plane (including fast
+// division), 8 eps*width for the delta's relative setup error over at most
+// n uses, and 16 eps*M for narrowed/rebased endpoints and probe arithmetic.
+// Round the fixed total up to 64 eps*M. Each plane addition contributes at
+// most another 4 eps*M: even beyond tEnd, |dir*tFace| is bounded by M plus
+// roundoff (n*eps < .001). No reciprocal of a grazing angle in this bound.
+// A parallel axis has no plane additions. The aligned bake bounds the voxel
+// count by MACROCELL_SIZE*n. Reserve strictly less than the ray's 1/4 voxel.
+VISRTX_HOST_DEVICE float nvdbFastRayLimit(const UniformGridData &g)
+{
+  // A single threshold (the strictest axis) fits in the grid's padding.
+  double limit = 0x1p30;
+  constexpr double eps = std::numeric_limits<float>::epsilon();
+  for (int a = 0; a < 3; ++a) {
+    const int n = g.dims[a];
+    const double lo = g.objectBounds.lower[a];
+    const double width = double(g.objectBounds.upper[a]) - lo;
+    // Keep intermediates of float projection, reciprocal and plane steps
+    // far from overflow, and FTZ error negligible even on the smallest axis.
+    if (n <= 0 || n > 1024 || !(width >= 0x1p-30 && width <= 0x1p30))
+      return -1.f;
+    const double voxel = width / (MACROCELL_SIZE * n);
+    // Leave slack for FP32 rounding of the limit and the per-ray comparison.
+    limit = fmin(limit, .24 * voxel / ((64 + 4 * n) * eps) - fabs(lo) - width);
+  }
+  return float(limit);
+}
+
+VISRTX_DEVICE bool nvdbFastVolumeRay(const Ray &ray, const UniformGridData &g)
+{
+  // Test bits before fast-math comparisons can flush a subnormal start
+  // or direction. The clipped FP32 walk takes nonnegative absolute times.
+  const unsigned begin = __float_as_uint(ray.t.lower);
+  if (!(g.nvdbFastRayLimit > 0.f) || !g.nvdbUnionCell
+      || !(ray.t.upper <= 0x1p30f) || (begin && begin < 0x800000u)
+      || begin > __float_as_uint(ray.t.upper) || !(ray.t.upper > 0.f))
+    return false;
+  for (int a = 0; a < 3; ++a) {
+    const unsigned bits = __float_as_uint(ray.dir[a]) & 0x7fffffffu;
+    if (bits
+        && (bits < __float_as_uint(0x1p-30f)
+            || bits > __float_as_uint(0x1p30f)))
+      return false;
+    if (!(fabsf(ray.org[a]) + 2.f * fabsf(ray.dir[a]) * ray.t.upper
+            < g.nvdbFastRayLimit))
+      return false;
+  }
+  return true;
+}
+
 // Clipped uniform-grid traversal. Face times are offsets from a single
 // double entry point. Order faces and step all tied axes in double. Only
 // sampler intervals are narrowed; the bake apron covers displaced faces.

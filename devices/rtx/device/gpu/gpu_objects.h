@@ -555,6 +555,7 @@ struct UniformGridData
 {
   ivec3 dims;
   box3 objectBounds;
+  float nvdbFastRayLimit{-1.f}; // object units; nonpositive disables FP32
   box1 *valueRanges; // min/max ranges
   // Local regular NanoVDB appends the whole-field union after the spatial
   // cells. Zero denotes no local NVDB partition (a collapsed grid uses [0]).
