@@ -59,9 +59,115 @@ struct ConstantMedium
   }
   VISRTX_DEVICE float stepOpacity(const Sample &s, float dt) const
   {
-    return -expm1f(-s.extinction * dt);
+    return -expm1f(-marchOpticalDepth(s, dt));
+  }
+  VISRTX_DEVICE float marchOpticalDepth(const Sample &s, float dt) const
+  {
+    return s.extinction * dt;
   }
 };
+// A non-divisible aligned NanoVDB domain. Even with a well-conditioned ray,
+// adding 127 float DDA steps rounds the final crossing short of the true end.
+// An apron can cover an internal boundary error, but not an unvisited tail.
+__global__ void nvdbCoverage(float *last)
+{
+  SpatialFieldGPUData field{};
+  field.grid.dims = {1, 1, 127};
+  field.grid.objectBounds = {vec3(-1, -1, 0), vec3(1, 1, 1009)};
+  VolumeGPUData volume{};
+  volume.data.principled.globalDensityMax = -1.f;
+  field.grid.nvdbUnionCell = 127;
+  detail::NvdbMedium<detail::PrincipledMedium> medium{volume, field};
+  const Ray ray{vec3(0, 0, -1024), vec3(0, 0, 1), {1024.f, 2033.f}};
+  auto walk = medium.segments(ray);
+  float t = ray.t.lower;
+  int cells = 0;
+  while (walk.valid() && walk.tEntry == t) {
+    t = walk.tExit;
+    ++cells;
+    walk.next();
+  }
+  *last = cells == 127 ? t : -1.f;
+}
+
+// Independent normalized-face oracle. x and z cross together and y is
+// parallel; reversing the ray must reverse the cell IDs, not the intervals.
+__global__ void nvdbFaces(int *errors)
+{
+  const int n = 4097, cells = 513;
+  const int sign = threadIdx.x % 2 ? -1 : 1;
+  const float setback = threadIdx.x / 2 ? 2048.f : 2.f;
+  SpatialFieldGPUData field{};
+  field.grid.dims = {cells, 1, cells};
+  field.grid.objectBounds = {vec3(0), vec3(n, 8, n)};
+  VolumeGPUData volume{};
+  volume.data.principled.globalDensityMax = -1.f;
+  field.grid.nvdbUnionCell = cells * cells;
+  detail::NvdbMedium<detail::PrincipledMedium> medium{volume, field};
+  const float start = sign > 0 ? -setback : n + setback;
+  const Ray ray{vec3(start, 4, start),
+      vec3(sign, 0, sign),
+      {setback + .25f, setback + n - .5f}};
+  int count = 0, bad = 0;
+  for (auto walk = medium.segments(ray); walk.valid(); walk.next(), ++count) {
+    const int id = sign > 0 ? count : cells - count - 1;
+    const float enter =
+        fmaxf(ray.t.lower, float(setback + double(n) * count / cells));
+    const float exit =
+        fminf(ray.t.upper, float(setback + double(n) * (count + 1) / cells));
+    bad += walk.cellIndex != size_t(id * (cells + 1)) || walk.tEntry != enter
+        || walk.tExit != exit || !(exit > enter);
+  }
+  bad += count != cells;
+  const Ray extreme{
+      vec3(0, 4, -0x1p24f), vec3(0, 0, 1), {0x1p24f, 0x1p24f + 4096.f}};
+  auto whole = medium.segments(extreme);
+  bad += !whole.valid() || whole.cellIndex != field.grid.nvdbUnionCell
+      || whole.tEntry != extreme.t.lower || whole.tExit != extreme.t.upper;
+  whole.next();
+  bad += whole.valid();
+
+  // These first two crossings differ by ~5e-7 (x first, then z),
+  // but both report 2056 in float. The second face owns the next span.
+  field.grid.dims = {2, 1, 2};
+  field.grid.nvdbUnionCell = 4;
+  field.grid.objectBounds.upper = {16, 8, 16};
+  const float dz = 0x1.fffffep-1f;
+  const Ray almostTied{
+      vec3(-2048, 4, -2048 * dz), vec3(1, 0, dz), {2048, 2064}};
+  auto close = medium.segments(almostTied);
+  if (close.valid())
+    close.next();
+  bad += !close.valid() || close.cellIndex != 3 || close.crossedAxis != 2;
+  errors[threadIdx.x] = bad;
+}
+
+bool checkNvdbCoverage()
+{
+  int *errors = nullptr, host[4]{};
+  if (cudaMalloc(&errors, sizeof(host)) != cudaSuccess)
+    return false;
+  nvdbFaces<<<1, 4>>>(errors);
+  const auto copied =
+      cudaMemcpy(host, errors, sizeof(host), cudaMemcpyDeviceToHost);
+  cudaFree(errors);
+  printf("clipped face mismatches (+/- near, +/- distant): %d %d %d %d\n",
+      host[0],
+      host[1],
+      host[2],
+      host[3]);
+  if (copied != cudaSuccess || host[0] || host[1] || host[2] || host[3])
+    return false;
+  float end = 0.f, *device = nullptr;
+  if (cudaMalloc(&device, sizeof(end)) != cudaSuccess)
+    return false;
+  nvdbCoverage<<<1, 1>>>(device);
+  const auto rc = cudaMemcpy(&end, device, sizeof(end), cudaMemcpyDeviceToHost);
+  cudaFree(device);
+  printf("clipped NanoVDB DDA end: %.9g expected 2033\n", end);
+  return rc == cudaSuccess && end == 2033.f;
+}
+
 // Both PCG streams produce U = 1 - 2^-24 at the second candidate.
 // Its optical flight is positive, but less than half an FP32 ulp at the
 // first candidate. The distance walk interleaves acceptance draws; the
@@ -490,7 +596,7 @@ __global__ void evaluate(Result *out, unsigned count)
 int main()
 {
   using namespace visrtx;
-  if (!checkShortFlights() || !checkLighting())
+  if (!checkNvdbCoverage() || !checkShortFlights() || !checkLighting())
     return 1;
   constexpr unsigned N = 100000;
   Result *device = nullptr;

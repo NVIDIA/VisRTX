@@ -78,7 +78,8 @@ VolumeGPUData Principled::gpuData() const
   data.field = m_densityField->index();
   data.bounds = m_densityField->bounds();
   data.stepSize = m_densityField->stepSize();
-  data.data.principled = {m_scattering, m_density, m_globalDensityMax, m_anisotropy};
+  data.data.principled = {
+      m_scattering, m_density, m_globalDensityMax, m_anisotropy};
   return data;
 }
 

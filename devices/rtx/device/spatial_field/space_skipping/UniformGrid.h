@@ -36,17 +36,20 @@
 
 namespace visrtx {
 
-constexpr int MACROCELL_SIZE = 8;
-
 struct UniformGrid
 {
   void init(ivec3 dims, box3 objectBounds);
 
-  void computeValueRanges(const SpatialFieldGPUData &sfgd);
+  bool computeValueRanges(const SpatialFieldGPUData &sfgd,
+      const nanovdb::GridMetaData *regularNvdb = nullptr);
 
   // Return a conservative positive-density upper bound. Local ranges are
   // usable only when the baked cell partition matches object-space traversal.
   bool densityBounds(float &maximum, bool &local);
+  bool hasLocalNvdbRanges() const
+  {
+    return m_densityRanges == DensityRanges::LocalNvdb;
+  }
 
   void cleanup();
   UniformGridData gpuData() const;
@@ -60,6 +63,7 @@ struct UniformGrid
       box1 cmRange = {0.f, 1.f}) const;
 
   size_t numCells() const;
+  size_t numRanges() const;
 
   box1 *m_valueRanges = nullptr;
   ivec3 m_dims;
@@ -67,7 +71,13 @@ struct UniformGrid
   box3 m_objectBounds;
 
  private:
-  enum class DensityRanges { Unavailable, Local, Global };
+  enum class DensityRanges
+  {
+    Unavailable,
+    Local,
+    LocalNvdb,
+    Global
+  };
   DensityRanges m_densityRanges{DensityRanges::Unavailable};
   float m_densityMax{-1.f}; // lazily reduced once per field bake
 };

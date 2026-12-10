@@ -93,20 +93,46 @@ void NvdbRegularField::finalize()
   const void *dataPtr = m_data->data(AddressSpace::HOST);
   const auto *gridData = static_cast<const nanovdb::GridData *>(dataPtr);
 
-  if (!gridData->isValid()) {
+  if (!gridData || m_data->size() < sizeof(nanovdb::GridMetaData)
+      || !gridData->isValid() || gridData->mGridSize > m_data->size()
+      || gridData->mGridSize < sizeof(nanovdb::GridMetaData)) {
     reportMessage(
         ANARI_SEVERITY_WARNING, "invalid NanoVDB grid data in spatial field");
     return;
   }
 
-  m_gridMetadata = nanovdb::GridMetaData(gridData);
-
-  if (m_gridMetadata->gridCount() != 1) {
+  if (gridData->mGridCount != 1) {
     reportMessage(ANARI_SEVERITY_WARNING,
         "VisRTX NanoVDB support's a single grid per file");
     return;
   }
 
+  // GridMetaData reads the root bbox even when the root is not adjacent to
+  // the tree. Bound that offset against the actual uploaded grid first.
+  const auto *tree =
+      static_cast<const nanovdb::TreeData *>(gridData->treePtr());
+  const auto root = tree->mNodeOffset[3];
+  if (root < sizeof(nanovdb::TreeData) || root % NANOVDB_DATA_ALIGNMENT != 0
+      || root > gridData->mGridSize - sizeof(nanovdb::GridData)
+              - sizeof(nanovdb::CoordBBox) - sizeof(uint32_t)) {
+    reportMessage(ANARI_SEVERITY_WARNING, "invalid NanoVDB root offset");
+    return;
+  }
+  m_gridMetadata = nanovdb::GridMetaData(gridData);
+  const auto &bbox = m_gridMetadata->indexBBox();
+  for (int i = 0; i < 3; ++i) {
+    // The sampler clamps to float endpoints before converting to integer
+    // voxel coordinates. Reject endpoints which round outside the baked box.
+    if (bbox.min()[i] > bbox.max()[i]
+        || double(float(bbox.min()[i])) < bbox.min()[i]
+        || double(float(bbox.max()[i])) > bbox.max()[i]
+        || int64_t(bbox.max()[i]) - bbox.min()[i] + 1
+            > INT_MAX - MACROCELL_SIZE) {
+      reportMessage(
+          ANARI_SEVERITY_WARNING, "unrepresentable NanoVDB index bounds");
+      return;
+    }
+  }
   m_deviceBuffer.upload(
       static_cast<const std::byte *>(dataPtr), m_data->size());
 
@@ -114,16 +140,26 @@ void NvdbRegularField::finalize()
   auto boundsMax = m_gridMetadata->worldBBox().max();
   m_bounds = box3(glm::vec3(boundsMin[0], boundsMin[1], boundsMin[2]),
       glm::vec3(boundsMax[0], boundsMax[1], boundsMax[2]));
-  auto voxelSize = m_gridMetadata->voxelSize();
-  m_voxelSize = glm::vec3(voxelSize[0], voxelSize[1], voxelSize[2]);
+  // NanoVDB can store map(1,1,1)-map(0,0,0) as voxelSize: components
+  // need not be lengths on reflected/rotated grids. Use the three affine
+  // voxel edge lengths so a valid global fallback can still be marched.
+  for (int i = 0; i < 3; ++i) {
+    nanovdb::Vec3d axis(0.);
+    axis[i] = 1.;
+    m_voxelSize[i] = float(m_gridMetadata->map().applyJacobian(axis).length());
+  }
 
   buildGrid();
-  upload();
+  if (isValid())
+    upload();
+  else
+    reportMessage(
+        ANARI_SEVERITY_WARNING, "could not bake NanoVDB field ranges");
 }
 
 bool NvdbRegularField::isValid() const
 {
-  return m_data && m_data->elementType() == ANARI_UINT8;
+  return m_uniformGrid.m_valueRanges != nullptr;
 }
 
 box3 NvdbRegularField::bounds() const
@@ -198,8 +234,19 @@ void NvdbRegularField::cleanup()
 void NvdbRegularField::buildGrid()
 {
   auto gridSize = m_gridMetadata->indexBBox().dim();
+  // Bound the product before UniformGrid multiplies dimensions for the
+  // allocation and the one-dimensional CUDA launch (1024 ranges/block,
+  // including the whole-field union).
+  uint64_t cells = 1;
+  for (int i = 0; i < 3; ++i) {
+    const auto n = iDivUp(gridSize[i], MACROCELL_SIZE);
+    if (cells > (uint64_t(INT_MAX) * 1024 - 1) / n)
+      return;
+    cells *= n;
+  }
   m_uniformGrid.init(ivec3(gridSize[0], gridSize[1], gridSize[2]), m_bounds);
-  m_uniformGrid.computeValueRanges(gpuData());
+  if (!m_uniformGrid.computeValueRanges(gpuData(), &*m_gridMetadata))
+    m_uniformGrid.cleanup();
 }
 
 } // namespace visrtx
