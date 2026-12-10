@@ -377,6 +377,72 @@ void setSheetIsosurface(Scene &s, anari::SpatialField field)
   anari::commitParameters(d, s.world);
 }
 
+// Two 8-voxel macrocells in one brick. The only crossing is the nearest
+// transition from voxel 7 to 8; both cells' ranges bracket the isovalue.
+// With |dz| = .8f, the entry-relative face time 8 / |dz| rounds to 10.f.
+// Reconstructing the entry at 10.f puts it just beyond the voxel plane.
+bool roundedNearestFace(anari::Device d)
+{
+  nanovdb::tools::build::Grid<float> grid(0.f);
+  {
+    auto acc = grid.getWriteAccessor();
+    acc.setValue({0, 0, 0}, 0.f);
+    for (int x = 0; x < 16; ++x)
+      for (int y = 0; y < 16; ++y)
+        for (int z = 8; z < 16; ++z)
+          acc.setValue({x, y, z}, 1.f);
+  }
+  auto handle = nanovdb::tools::createNanoGrid(grid);
+  Scene s(d, "interactive", {1, 1});
+  auto field = anari::newObject<anari::SpatialField>(d, "nanovdb");
+  const ObjectOwner owner(d, field);
+  anari::setParameterArray1D(d,
+      field,
+      "data",
+      static_cast<const uint8_t *>(handle.data()),
+      handle.bufferSize());
+  anari::setParameter(d, field, "dataCentering", "cell");
+  anari::setParameter(d, field, "filter", "nearest");
+  anari::commitParameters(d, field);
+  setSheetIsosurface(s, field);
+  anari::setParameter(d, s.renderer, "pixelSamples", 1);
+  anari::commitParameters(d, s.renderer);
+  anari::setParameter(d, s.camera, "height", 1.e-7f);
+  bool ok = true;
+  for (bool reverse : {false, true}) {
+    const float sign = reverse ? -1.f : 1.f;
+    anari::setParameter(d,
+        s.camera,
+        "position",
+        Vec3{reverse ? 15.f : 1.f, 8.f, reverse ? 18.f : -2.f});
+    anari::setParameter(
+        d, s.camera, "direction", Vec3{sign * .6f, 0, sign * .8f});
+    anari::commitParameters(d, s.camera);
+    // Full brick, then clips immediately before and after the transition.
+    for (float clip : {reverse ? 16.f : 0.f,
+             std::nextafter(8.f, reverse ? 16.f : 0.f),
+             std::nextafter(8.f, reverse ? 0.f : 16.f)}) {
+      Box3 roi{Vec3{0, 0, 0}, Vec3{16, 16, 16}};
+      roi[reverse ? 1 : 0][2] = clip;
+      anariSetParameter(d, field, "roi", ANARI_FLOAT32_BOX3, roi.data());
+      anari::commitParameters(d, field);
+      const auto image = s.render();
+      const bool expectHit = sign * (8.f - clip) > 0.f;
+      // Camera-to-face distance is 10 / .8 in both directions.
+      const float depth = image.depth[0], nz = image.normal[0][2];
+      printf("nearest face reverse=%d clip=%a expected=%d depth=%g nz=%g\n",
+          reverse,
+          clip,
+          expectHit,
+          depth,
+          nz);
+      ok &= expectHit ? std::abs(depth - 12.5f) < 1.e-4f && sign * nz < -.99f
+                      : depth > 1.e10f;
+    }
+  }
+  return ok;
+}
+
 bool shearedSheetNormal(anari::Device d)
 {
   Scene s(d, "interactive", {1, 1});
@@ -573,7 +639,8 @@ int main()
 {
   auto d = makeVisRTXDevice(status);
   const visrtx::fogtest::ObjectOwner owner(d, d);
-  bool ok = run(d, "quality");
+  bool ok = roundedNearestFace(d);
+  ok &= run(d, "quality");
   ok &= run(d, "interactive");
   ok &= tfLayer(d, "quality");
   ok &= tfLayer(d, "interactive");

@@ -120,6 +120,7 @@ class NvdbTraversal
   VISRTX_DEVICE NvdbTraversal(
       const Ray &ray, const UniformGridData &g, bool local);
   VISRTX_DEVICE static glm::dvec3 entryPoint(const Ray &ray);
+  VISRTX_DEVICE ivec3 cell() const { return m_cell; }
   VISRTX_DEVICE bool valid() const;
   VISRTX_DEVICE void next();
 
