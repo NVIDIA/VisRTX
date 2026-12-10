@@ -40,8 +40,7 @@ __global__ void buildBricksGPU(box3 *bricks,
   const ivec3 mcEnd = min(mcBegin + ivec3(BRICK_SIZE), grid.dims);
 
   bool active = false;
-  vec3 lo(3.0e38f);
-  vec3 hi(-3.0e38f);
+  ivec3 first = mcEnd, last = mcBegin;
   for (int z = mcBegin.z; z < mcEnd.z; ++z) {
     for (int y = mcBegin.y; y < mcEnd.y; ++y) {
       for (int x = mcBegin.x; x < mcEnd.x; ++x) {
@@ -62,17 +61,35 @@ __global__ void buildBricksGPU(box3 *bricks,
           continue;
         active = true;
         const ivec3 mc(x, y, z);
-        lo = min(lo,
-            grid.objectBounds.lower + (vec3(mc) / vec3(grid.dims)) * gridSize);
-        hi = max(hi,
-            grid.objectBounds.lower
-                + (vec3(mc + ivec3(1)) / vec3(grid.dims)) * gridSize);
+        first = min(first, mc);
+        last = max(last, mc + ivec3(1));
       }
     }
   }
 
   flags[b] = active ? uint8_t(1) : uint8_t(0);
-  bricks[b] = active ? box3(lo, hi) : box3(vec3(0.f), vec3(0.f));
+  if (!active) {
+    bricks[b] = box3(vec3(0.f), vec3(0.f));
+    return;
+  }
+  if (grid.nvdbUnionCell) {
+    // The BLAS culls before the DDA can consult a range. Enclose the exact
+    // normalized integer faces, rounding outwards even under cancellation.
+    box3 bounds;
+    for (int a = 0; a < 3; ++a) {
+      const double lo = grid.objectBounds.lower[a],
+                   hi = grid.objectBounds.upper[a];
+      bounds.lower[a] = __double2float_rd(__dadd_rd(
+          lo, __dmul_rd(__ddiv_rd(first[a], grid.dims[a]), __dsub_rd(hi, lo))));
+      bounds.upper[a] = __double2float_ru(__dadd_ru(
+          lo, __dmul_ru(__ddiv_ru(last[a], grid.dims[a]), __dsub_ru(hi, lo))));
+    }
+    bricks[b] = bounds;
+  } else {
+    bricks[b] = {
+        grid.objectBounds.lower + (vec3(first) / vec3(grid.dims)) * gridSize,
+        grid.objectBounds.lower + (vec3(last) / vec3(grid.dims)) * gridSize};
+  }
 }
 
 size_t buildIsosurfaceBricks(cudaStream_t stream,

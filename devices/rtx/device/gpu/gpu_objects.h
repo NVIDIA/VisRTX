@@ -549,11 +549,16 @@ struct SurfaceGPUData
 
 // Spatial Fields //
 
+constexpr int MACROCELL_SIZE = 8;
+
 struct UniformGridData
 {
   ivec3 dims;
   box3 objectBounds;
   box1 *valueRanges; // min/max ranges
+  // Local regular NanoVDB appends the whole-field union after the spatial
+  // cells. Zero denotes no local NVDB partition (a collapsed grid uses [0]).
+  size_t nvdbUnionCell{0};
 };
 
 enum class SpatialFieldFilter : uint8_t

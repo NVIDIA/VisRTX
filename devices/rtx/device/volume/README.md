@@ -112,7 +112,18 @@ connections as well. Surface lighting keeps its existing shadow early-outs.
 Tracking requires a conservative upper bound on extinction (a majorant).
 Built-in voxel range kernels skip nonfinite values when computing extrema;
 if a cell has no finite values, its density bound is zero. Regular fields use
-per-cell bounds; nonuniform and NanoVDB fields use the global maximum. Custom
+per-cell bounds. Regular NanoVDB fields share one scalar range grid with TF
+and isosurfaces. Its cells enclose the nearest/linear filter footprint, including
+clamped edge values and background. Positive axis-aligned scale and translation
+use local ranges when the sampler's float index map and the traversal box agree
+to within the bake's error margin. Other maps (including rotation or shear)
+use the union of the ranges, rather than using a potentially unrelated index
+bin to skip an object-space cell. This also corrects TF skipping on such maps.
+Principled tracking can use the global bound for an individual distant ray if
+its float boundary times cannot distinguish local cells accurately. A physical
+step length on oblique/reflected maps is derived from the affine voxel edges,
+not from the signed components of a transformed diagonal. Nonuniform
+rectilinear fields still use their global density maximum. Custom
 fields must supply conservative per-cell or global ranges, not just point
 samples. A provider's `+inf` upper bound is not a vacuum sample: it fails to
 establish a finite majorant, so the entire principled volume is invalid until

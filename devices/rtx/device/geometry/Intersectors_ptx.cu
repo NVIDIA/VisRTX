@@ -972,9 +972,12 @@ VISRTX_DEVICE void marchVoxelsMacrocellSkip(const IsosurfaceGeometryData &iso,
   // objRay.dir is non-unit under instance scaling, so convert to ray-t units.
   const float margin = 2.f * iso.stepSize / length(objRay.dir);
 
-  GridTraversal mc(objRay, field.grid.dims, field.grid.objectBounds);
+  // This float walk cannot certify NanoVDB macrocell membership. Use the
+  // whole-field range within the brick already selected by the BVH.
+  const size_t whole = field.grid.nvdbUnionCell;
+  GridTraversal mc(objRay, whole ? ivec3(1) : field.grid.dims, field.grid.objectBounds);
   while (mc.valid()) {
-    const box1 vr = field.grid.valueRanges[mc.cellIndex];
+    const box1 vr = field.grid.valueRanges[whole ? whole : mc.cellIndex];
     bool active = vr.lower <= vr.upper;
     if (active) {
       active = false;

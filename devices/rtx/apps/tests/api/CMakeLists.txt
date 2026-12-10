@@ -84,6 +84,17 @@ set_tests_properties(TestSampleAddressing PROPERTIES TIMEOUT 120)
 make_test(TestVolumeIntervals)
 make_test(TestTf1DQualityAppearance)
 make_test(TestPrincipledVolume)
+make_test(TestNvdbDensityBounds)
+target_sources(TestNvdbDensityBounds PRIVATE ../../../device/utility/MemoryAllocation.cpp)
+# Inspect the published native guide without adding a public debug parameter.
+target_compile_definitions(TestNvdbDensityBounds PRIVATE
+  $<TARGET_PROPERTY:anari_library_visrtx,COMPILE_DEFINITIONS>)
+target_include_directories(TestNvdbDensityBounds PRIVATE
+  $<TARGET_PROPERTY:anari_library_visrtx,INCLUDE_DIRECTORIES>)
+target_link_libraries(TestNvdbDensityBounds PRIVATE
+  CUDA::cudart visrtx::glm nonstd::scope-lite)
+set_tests_properties(TestNvdbDensityBounds PROPERTIES ENVIRONMENT
+  "LD_LIBRARY_PATH=$<TARGET_FILE_DIR:anari_library_visrtx>:$ENV{LD_LIBRARY_PATH}")
 make_test(TestVolumeSingleScatter)
 make_test(TestQualityMediumGeometry)
 target_include_directories(TestPrincipledVolume PRIVATE

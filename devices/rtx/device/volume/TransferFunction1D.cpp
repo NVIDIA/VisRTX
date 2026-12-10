@@ -109,7 +109,7 @@ void TransferFunction1D::finalize()
 
   discritizeTFData();
   createTFTexture();
-  const size_t numCells = m_field->m_uniformGrid.numCells();
+  const size_t numCells = m_field->m_uniformGrid.numRanges();
   if (m_opacityBoundsCells != numCells) {
     releaseOpacityBounds();
     const auto allocation =
@@ -152,8 +152,8 @@ VolumeGPUData TransferFunction1D::gpuData() const
   retval.bounds = m_field->bounds();
   retval.stepSize = m_field->stepSize();
   retval.data.tf1d.tfTex = m_textureObject;
-  retval.data.tf1d.opacityBounds =
-      m_boundsReady && m_opacityBoundsCells == m_field->m_uniformGrid.numCells()
+  retval.data.tf1d.opacityBounds = m_boundsReady
+          && m_opacityBoundsCells == m_field->m_uniformGrid.numRanges()
       ? m_opacityBounds
       : nullptr;
   retval.data.tf1d.valueRange = m_valueRange;
