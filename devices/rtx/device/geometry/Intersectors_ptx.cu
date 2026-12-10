@@ -544,59 +544,18 @@ VISRTX_DEVICE void marchIsosurface(const IsosurfaceGeometryData &iso,
   }
 }
 
-template <typename SamplerState>
-VISRTX_DEVICE vec3 voxelFaceNormal(const SamplerState &, int axis)
-{
-  vec3 n(0.f);
-  n[axis] = 1.f;
-  return n;
-}
-
-template <typename T>
-VISRTX_DEVICE vec3 voxelFaceNormal(
-    const NvdbRegularSamplerState<T> &st, int axis)
-{
-  nanovdb::Vec3f indexNormal(0.f);
-  indexNormal[axis] = 1.f;
-  const auto n = st.grid->indexToWorldGradF(indexNormal);
-  return vec3(glm::normalize(glm::dvec3(n[0], n[1], n[2])));
-}
-
-template <typename State>
-VISRTX_DEVICE bool nearestFaceCrossing(const State &st,
-    float vCur,
-    float &vPrev,
-    const vec3 &rd,
-    int crossedAxis,
-    const float *isovals,
-    uint32_t numIsovalues,
-    float tEntry,
-    double depthBase)
-{
-  // Scan all isovalues (no divergent in-loop early-out; the uniform trip
-  // count lets ptxas unroll). Every bracket shares this face's t, so report
-  // the first.
-  int hitIdx = -1;
-  for (uint32_t i = 0; i < numIsovalues; ++i) {
-    const float iv = isovals[i];
-    if (hitIdx < 0 && ((vPrev < iv) != (vCur < iv)))
-      hitIdx = int(i);
-  }
-  if (hitIdx >= 0) {
-    vec3 n = voxelFaceNormal(st, crossedAxis);
-    if (dot(n, rd) > 0.f)
-      n = -n;
-    reportIntersectionIsosurface(
-        float(depthBase + tEntry), n, uint32_t(hitIdx));
-    return true; // front-to-back: first crossing is the nearest hit
-  }
-  vPrev = vCur;
-  return false;
-}
-
-// Nearest compares voxel values across the entry face; linear carries the
-// exact exit-face value into the next trilinear piece. Regular NanoVDB gets
-// its nearest value directly from the traversed voxel instead of a midpoint.
+// Per-voxel crossing test shared by all four grid voxelDDASegment variants
+// below — the only per-filter logic, factored out so the four overloads differ
+// only in their traversal mechanics. st.filter is a per-field constant, so the
+// branch is warp-uniform. Nearest = piecewise-constant face test (one midpoint
+// sample; report the entry-face normal at tEntry). Linear = the
+// trilinear-along- ray cubic (linearCrossing). Returns true and reports the hit
+// on a crossing; otherwise carries the predecessor sample `vPrev` (voxel
+// midpoint for nearest, exit-face value for linear) and returns false.
+// crossedAxis is the face the ray entered this voxel through. Callers seed
+// vPrev per-filter before the first voxel (nearest a quarter-voxel back; linear
+// the exact entry-face value, since linearCrossing consumes it as the cubic's
+// node-0).
 template <typename SamplerState>
 VISRTX_DEVICE bool crossingTest(const SamplerState &st,
     const SpatialFieldGPUData &field,
@@ -614,8 +573,25 @@ VISRTX_DEVICE bool crossingTest(const SamplerState &st,
   if (st.filter == SpatialFieldFilter::Nearest) {
     const float tMid = 0.5f * (tEntry + tExit);
     const float vCur = sampleValue(st, field, ro + tMid * rd);
-    return nearestFaceCrossing(
-        st, vCur, vPrev, rd, crossedAxis, isovals, numIsovalues, tEntry, depthBase);
+    // Scan all isovalues (no divergent in-loop early-out; the uniform trip
+    // count lets ptxas unroll). Every bracket shares this face's t, so report
+    // the first.
+    int hitIdx = -1;
+    for (uint32_t i = 0; i < numIsovalues; ++i) {
+      const float iv = isovals[i];
+      if (hitIdx < 0 && ((vPrev < iv) != (vCur < iv)))
+        hitIdx = int(i);
+    }
+    if (hitIdx >= 0) {
+      vec3 n(0.f); // face the ray entered this voxel through
+      n[crossedAxis] = 1.f;
+      if (dot(n, rd) > 0.f)
+        n = -n;
+      reportIntersectionIsosurface(
+          float(depthBase + tEntry), n, uint32_t(hitIdx));
+      return true; // front-to-back: first crossing is the nearest hit
+    }
+    vPrev = vCur;
   } else {
     // Exit-face value sampled only on the linear path (nearest keeps its single
     // midpoint sample). Carried as the next voxel's entry value -> one
@@ -705,8 +681,7 @@ VISRTX_DEVICE bool voxelDDASegment(const IsosurfaceGeometryData &iso,
   return false;
 }
 
-// Regular NanoVDB: walk the index-space knots of the actual interpolant.
-// Adjacent trilinear pieces meet at integer planes, nearest at half-integers.
+// Regular NanoVDB: walk the integer knots of the trilinear interpolant.
 template <typename ValueType>
 VISRTX_DEVICE bool voxelDDASegment(const IsosurfaceGeometryData &iso,
     const SpatialFieldGPUData &field,
@@ -725,7 +700,6 @@ VISRTX_DEVICE bool voxelDDASegment(const IsosurfaceGeometryData &iso,
   const glm::dvec3 world = glm::dvec3(ro) + double(t0) * glm::dvec3(rd);
   glm::dvec3 entry, dir, lo;
   ivec3 dims;
-  const bool nearest = st.filter == SpatialFieldFilter::Nearest;
   for (int a = 0; a < 3; ++a) {
     double p = 0., d = 0.;
     for (int j = 0; j < 3; ++j) {
@@ -735,47 +709,14 @@ VISRTX_DEVICE bool voxelDDASegment(const IsosurfaceGeometryData &iso,
     }
     entry[a] = (p - st.offsetDown[a]) * st.scale[a] + st.offsetUp[a];
     dir[a] = d * st.scale[a]; // Jacobian, never subtract two distant points
-    lo[a] = double(st.indexMin[a]) - (nearest ? .5 : 1.);
-    dims[a] = int(double(st.indexMax[a]) - st.indexMin[a]) + (nearest ? 1 : 2);
+    lo[a] = double(st.indexMin[a]) - 1.;
+    dims[a] = int(double(st.indexMax[a]) - st.indexMin[a]) + 2;
   }
   // Linear includes both clamped exterior pieces, even for a one-node axis.
   NvdbTraversal trav({t0, t1}, entry, dir, lo, glm::dvec3(dims), dims);
   if (!trav.valid())
     return false;
-  float vPrev;
-  if (nearest) {
-    // Just before the entry *face*. At an interior clip the predecessor
-    // must be the same voxel, not an arbitrary backstep across an ROI.
-    auto index = nanovdb::Vec3f(0.f);
-    for (int a = 0; a < 3; ++a) {
-      const double plane = entry[a] + .5;
-      double voxel = floor(plane);
-      if (dir[a] != 0. && voxel == plane) {
-        voxel -= dir[a] > 0.;
-        trav.crossedAxis = a;
-      }
-      index[a] = float(voxel);
-    }
-    vPrev = nvdbSampleAtIndex(st, index);
-    for (; trav.valid(); trav.next()) {
-      // A midpoint of a very short clipped span can round into its neighbour.
-      // The DDA already knows which side of the face it is visiting.
-      const auto c = trav.cell();
-      const float value =
-          nvdbSampleAtIndex(st, st.indexMin + nanovdb::Vec3f(c.x, c.y, c.z));
-      if (nearestFaceCrossing(st, value,
-              vPrev,
-              rd,
-              trav.crossedAxis,
-              isovals,
-              numIsovalues,
-              trav.tEntry,
-              depthBase))
-        return true;
-    }
-    return false;
-  }
-  vPrev = sampleValue(st, field, ro + t0 * rd);
+  float vPrev = sampleValue(st, field, ro + t0 * rd);
   while (trav.valid()) {
     if (crossingTest(st,
             field,
@@ -1139,6 +1080,127 @@ VISRTX_DEVICE void intersectIsoField(const IsosurfaceGeometryData &iso,
   marchIsosurfaceVoxels(iso, field, st, objRay, ss);
 }
 
+// Nearest values change only at half-integer index faces. Score the values
+// on both sides of each face without sampling a rounded span midpoint.
+template <typename T>
+VISRTX_DEVICE bool nearestNvdbFaces(const IsosurfaceGeometryData &iso,
+    const NvdbRegularSamplerState<T> &st,
+    glm::dvec3 org,
+    glm::dvec3 dir,
+    double begin,
+    double end,
+    double depthBase)
+{
+  ivec3 cell, step, lo, hi;
+  glm::dvec3 times;
+  constexpr double inf = std::numeric_limits<double>::infinity();
+  auto faceTime = [&](int a, int voxel, int direction) {
+    return (double(voxel) + .5 * direction - org[a]) / dir[a];
+  };
+  auto nextFace = [&](int a) {
+    return step[a] && cell[a] != (step[a] > 0 ? hi[a] : lo[a])
+        ? faceTime(a, cell[a], step[a])
+        : inf;
+  };
+  for (int a = 0; a < 3; ++a) {
+    lo[a] = int(st.indexMin[a]);
+    hi[a] = int(st.indexMax[a]);
+    step[a] = (dir[a] > 0.) - (dir[a] < 0.);
+    const double atBegin = floor(fma(begin, dir[a], org[a]) + .5);
+    cell[a] = int(fmin(fmax(atBegin, double(lo[a])), double(hi[a])));
+    // Use the same face times for ownership and for stepping. The voxel
+    // selected by floor may be on the far side of an entry tie or roundoff.
+    if (step[a] && cell[a] != (step[a] > 0 ? lo[a] : hi[a])
+        && faceTime(a, cell[a], -step[a]) >= begin)
+      cell[a] -= step[a];
+    times[a] = nextFace(a);
+  }
+
+  auto value = [&] {
+    return st.accessor.getValue(nanovdb::Coord(cell.x, cell.y, cell.z));
+  };
+  float previous = value();
+  while (true) {
+    int axis = times.y < times.x ? 1 : 0;
+    if (times.z < times[axis])
+      axis = 2;
+    const double t = times[axis];
+    if (!(t <= end))
+      return false;
+    for (int a = 0; a < 3; ++a) {
+      if (times[a] == t) {
+        cell[a] += step[a];
+        times[a] = nextFace(a);
+      }
+    }
+    const float current = value();
+    if (t >= begin) {
+      for (uint32_t i = 0; i < iso.numIsovalues; ++i) {
+        const float iv = iso.isovalues[i];
+        if ((previous < iv) != (current < iv)) {
+          nanovdb::Vec3f indexNormal(0.f);
+          indexNormal[axis] = float(-step[axis]);
+          const auto n = st.grid->indexToWorldGradF(indexNormal);
+          const vec3 normal(glm::normalize(glm::dvec3(n[0], n[1], n[2])));
+          reportIntersectionIsosurface(float(depthBase + t), normal, i);
+          return true;
+        }
+      }
+    }
+    previous = current;
+  }
+}
+
+template <typename T>
+VISRTX_DEVICE void intersectNearestNvdb(const IsosurfaceGeometryData &iso,
+    const SpatialFieldGPUData &field,
+    const NvdbRegularSamplerState<T> &st,
+    const Ray &ray,
+    bool local,
+    double begin,
+    double end)
+{
+  const glm::dvec3 worldDir(ray.dir);
+  const glm::dvec3 worldEntry = glm::dvec3(ray.org) + begin * worldDir;
+  const auto &map = st.grid->map();
+  glm::dvec3 indexEntry, indexDir;
+  for (int a = 0; a < 3; ++a) {
+    double p = 0., d = 0.;
+    for (int j = 0; j < 3; ++j) {
+      const double m = map.mInvMatF[3 * a + j];
+      p += m * (worldEntry[j] - map.mVecF[j]);
+      d += m * worldDir[j];
+    }
+    indexEntry[a] = (p - st.offsetDown[a]) * st.scale[a] + st.offsetUp[a];
+    indexDir[a] = d * st.scale[a];
+  }
+  const auto &g = field.grid;
+  const glm::dvec3 lo(g.objectBounds.lower);
+  const glm::dvec3 width = glm::dvec3(g.objectBounds.upper) - lo;
+  NvdbIsoTraversal mc(0.,
+      end - begin,
+      worldEntry,
+      worldDir,
+      lo,
+      width,
+      g.dims,
+      local,
+      g.nvdbUnionCell);
+  // The apron includes both voxels at a shared face. Test that face in
+  // either adjoining active span, but never extend the clipped interval.
+  for (; mc.valid(); mc.next()) {
+    const auto vr = g.valueRanges[mc.cellIndex];
+    for (uint32_t i = 0; i < iso.numIsovalues; ++i) {
+      if (iso.isovalues[i] >= vr.lower && iso.isovalues[i] <= vr.upper) {
+        if (nearestNvdbFaces(
+                iso, st, indexEntry, indexDir, mc.tEntry, mc.tExit, begin))
+          return;
+        break;
+      }
+    }
+  }
+}
+
 // Clip before narrowing t: a distant ray's whole brick can fit between
 // consecutive FP32 depths. Only the reported OptiX depth must be absolute.
 template <typename T>
@@ -1167,42 +1229,36 @@ VISRTX_DEVICE void intersectIsoField(const IsosurfaceGeometryData &iso,
   }
   if (!(begin < end))
     return;
-  ray.t = {float(begin), float(end)};
+  Ray clipped = ray;
+  clipped.t = {float(begin), float(end)};
   const bool local =
-      field.grid.nvdbUnionCell && nvdbRayFitsApron(ray, field.grid);
+      field.grid.nvdbUnionCell && nvdbRayFitsApron(clipped, field.grid);
+  if (st.filter == SpatialFieldFilter::Nearest) {
+    intersectNearestNvdb(iso, field, st, ray, local, begin, end);
+    return;
+  }
   ray.org = vec3(glm::dvec3(ray.org) + begin * glm::dvec3(ray.dir));
   ray.t = {0.f, float(end - begin)};
-  // Walk contiguous active nearest cells as one voxel interval. A shared
-  // macrocell time is rounded to float; restarting the voxel DDA there can
-  // put both predecessor samples on the same side of a coincident face.
-  // Never merge through an inactive cell or beyond this clipped brick.
+  // Baked neighbour stencils overlap at a shared face. Both active segments
+  // test the face; never extend through a brick or the clipped ROI.
   NvdbTraversal mc(ray, field.grid, local);
-  auto active = [&]() {
+  for (; mc.valid(); mc.next()) {
     const auto vr = field.grid.valueRanges[mc.cellIndex];
-    for (uint32_t i = 0; i < iso.numIsovalues; ++i)
-      if (iso.isovalues[i] >= vr.lower && iso.isovalues[i] <= vr.upper)
-        return true;
-    return false;
-  };
-  while (mc.valid()) {
-    if (!active()) {
-      mc.next();
-      continue;
-    }
-    const float t0 = mc.tEntry;
-    float t1 = mc.tExit;
-    const bool merge = st.filter == SpatialFieldFilter::Nearest;
-    if (merge) {
-      mc.next();
-      while (mc.valid() && active()) {
-        t1 = mc.tExit;
-        mc.next();
+    for (uint32_t i = 0; i < iso.numIsovalues; ++i) {
+      if (iso.isovalues[i] >= vr.lower && iso.isovalues[i] <= vr.upper) {
+        if (voxelDDASegment(iso,
+                field,
+                st,
+                ray.org,
+                ray.dir,
+                mc.tEntry,
+                mc.tExit,
+                ss,
+                begin))
+          return;
+        break;
       }
     }
-    if (voxelDDASegment(iso, field, st, ray.org, ray.dir, t0, t1, ss, begin))
-      return;
-    if (!merge)
-      mc.next();
   }
 }
 

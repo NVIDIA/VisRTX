@@ -358,7 +358,7 @@ auto sheet(int n)
   return nanovdb::tools::createNanoGrid(grid);
 }
 
-void setSheetIsosurface(Scene &s, anari::SpatialField field)
+void setSheetIsosurface(Scene &s, anari::SpatialField field, float zScale = 1.f)
 {
   auto d = s.d;
   auto g = anari::newObject<anari::Geometry>(d, "isosurface");
@@ -371,8 +371,18 @@ void setSheetIsosurface(Scene &s, anari::SpatialField field)
   anari::setAndReleaseParameter(d, surface, "geometry", g);
   anari::setAndReleaseParameter(d, surface, "material", m);
   anari::commitParameters(d, surface);
-  anari::unsetParameter(d, s.world, "instance");
-  anari::setParameterArray1D(d, s.world, "surface", &surface, 1);
+  if (zScale == 1.f) {
+    anari::unsetParameter(d, s.world, "instance");
+    anari::setParameterArray1D(d, s.world, "surface", &surface, 1);
+  } else {
+    auto group = anari::newObject<anari::Group>(d);
+    anari::setParameterArray1D(d, group, "surface", &surface, 1);
+    anari::commitParameters(d, group);
+    anari::setAndReleaseParameter(d, s.instance, "group", group);
+    const float xfm[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, zScale, 0, 0, 0, 0, 1};
+    anari::setParameter(d, s.instance, "transform", ANARI_FLOAT32_MAT4, xfm);
+    anari::commitParameters(d, s.instance);
+  }
   anari::release(d, surface);
   anari::commitParameters(d, s.world);
 }
@@ -633,6 +643,83 @@ bool longSheet(anari::Device d, const char *renderer, bool iso)
   }
   return ok;
 }
+bool nearestMacrocellFace(anari::Device d)
+{
+  Scene s(d, "interactive");
+  auto field = anari::newObject<anari::SpatialField>(d, "nanovdb");
+  const ObjectOwner owner(d, field);
+  anari::setParameter(d, field, "filter", "nearest");
+  anari::setParameter(d, field, "dataCentering", "cell");
+  anari::setParameter(d, s.renderer, "pixelSamples", 1);
+  anari::commitParameters(d, s.renderer);
+
+  auto check = [&](const char *label, float expected) {
+    const float depth = s.render().depth[4 * 8 + 4];
+    printf("nearest %s depth=%g expected=%g\n", label, depth, expected);
+    return std::abs(depth - expected) < 1.e-4f;
+  };
+
+  bool ok = true;
+  for (const int n : {16, 64}) {
+    for (const bool reverse : {false, true}) {
+      nanovdb::tools::build::Grid<float> grid(0.f);
+      const int zMin = n == 16 ? -8 : 0;
+      const int zMax = zMin + n;
+      const int face = zMin + n / 2;
+      {
+        auto acc = grid.getWriteAccessor();
+        acc.setValue({0, 0, zMin}, .01f);
+        acc.setValue({7, 7, zMax - 1}, .01f);
+        for (int x = 2; x < 6; ++x)
+          for (int y = 2; y < 6; ++y)
+            acc.setValue({x, y, face - int(reverse)}, 1.f);
+      }
+      auto handle = nanovdb::tools::createNanoGrid(grid);
+      anari::setParameterArray1D(d,
+          field,
+          "data",
+          static_cast<const uint8_t *>(handle.data()),
+          handle.bufferSize());
+      anari::unsetParameter(d, field, "roi");
+      anari::commitParameters(d, field);
+      // World z = 1.25 * local z, so the local direction is +/-0.8f.
+      setSheetIsosurface(s, field, 1.25f);
+      const float cameraZ = reverse ? 1.25f * zMax + 1.f : 1.25f * zMin - 1.f;
+      anari::setParameter(d, s.camera, "position", Vec3{4.f, 4.f, cameraZ});
+      anari::setParameter(
+          d, s.camera, "direction", Vec3{0.f, 0.f, reverse ? -1.f : 1.f});
+      anari::commitParameters(d, s.camera);
+      const float expected = n == 16 ? 11.f : 41.f;
+      ok &= check(reverse ? "reverse face" : "forward face", expected);
+      if (!reverse) {
+        const Box3 roi{
+            Vec3{0.f, 0.f, face + .125f}, Vec3{8.f, 8.f, float(zMax)}};
+        anariSetParameter(d, field, "roi", ANARI_FLOAT32_BOX3, roi.data());
+        anari::commitParameters(d, field);
+        ok &= check("ROI inside plateau", expected + 1.25f);
+      }
+      if (n == 16) {
+        // At z=0, the face and the exit just beyond it both narrow to the
+        // same float depth. Only the exit on the far side owns a crossing.
+        for (bool expectHit : {true, false}) {
+          const float outside = expectHit ? 0x1p-25f : -0x1p-25f;
+          Box3 roi{Vec3{0.f, 0.f, float(zMin)}, Vec3{8.f, 8.f, float(zMax)}};
+          roi[reverse ? 0 : 1][2] = reverse ? -outside : outside;
+          anariSetParameter(d, field, "roi", ANARI_FLOAT32_BOX3, roi.data());
+          anari::commitParameters(d, field);
+          const float depth = s.render().depth[4 * 8 + 4];
+          printf("nearest thin ROI exit reverse=%d hit=%d depth=%g\n",
+              reverse,
+              expectHit,
+              depth);
+          ok &=
+              expectHit ? std::abs(depth - expected) < 1.e-4f : depth > 1.e10f;
+        }
+      }
+    }
+  }
+  return ok;
+}
 } // namespace
 
 int main()
@@ -647,6 +734,7 @@ int main()
   ok &= longSheet(d, "quality", false);
   ok &= longSheet(d, "interactive", false);
   ok &= longSheet(d, "interactive", true);
+  ok &= nearestMacrocellFace(d);
   ok &= shearedSheetNormal(d);
   return ok ? 0 : 1;
 }
