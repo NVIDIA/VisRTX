@@ -41,13 +41,18 @@ namespace visrtx {
 // reading cellIndex / tEntry / tExit each iteration and calling next().
 struct GridTraversal
 {
-  size_t cellIndex; // size_t: the linear index overflows int32 above ~2^31 cells
+  size_t
+      cellIndex; // size_t: the linear index overflows int32 above ~2^31 cells
   float tEntry;
   float tExit;
   int crossedAxis; // axis of the face the ray entered the current cell through
 
-  VISRTX_DEVICE GridTraversal(const Ray &ray, ivec3 gridDims, box3 bounds)
-      : m_gridDims(gridDims), m_tEnd(ray.t.upper), m_valid(false)
+  VISRTX_DEVICE GridTraversal(
+      const Ray &ray, ivec3 gridDims, box3 bounds, bool alreadyClipped = false)
+      : m_gridDims(gridDims),
+        m_tEnd(ray.t.upper),
+        m_alreadyClipped(alreadyClipped),
+        m_valid(false)
   {
     if (gridDims.x <= 0 || gridDims.y <= 0 || gridDims.z <= 0)
       return;
@@ -66,6 +71,8 @@ struct GridTraversal
     for (int axis = 0; axis < 3; ++axis) {
       if (ray.dir[axis] != 0.f) {
         rcpDir[axis] = 1.f / ray.dir[axis];
+        if (m_alreadyClipped)
+          continue;
         const float t1 = (bounds.lower[axis] - ray.org[axis]) * rcpDir[axis];
         const float t2 = (bounds.upper[axis] - ray.org[axis]) * rcpDir[axis];
         const float tNear = min(t1, t2);
@@ -76,8 +83,9 @@ struct GridTraversal
         tOut = min(tOut, max(t1, t2));
       } else {
         rcpDir[axis] = 0.f;
-        if (ray.org[axis] < bounds.lower[axis]
-            || ray.org[axis] > bounds.upper[axis])
+        if (!m_alreadyClipped
+            && (ray.org[axis] < bounds.lower[axis]
+                || ray.org[axis] > bounds.upper[axis]))
           return;
       }
     }
@@ -108,6 +116,7 @@ struct GridTraversal
         m_tDelta[axis] = inf;
         m_tMax[axis] = inf;
       }
+      keepOuterCell(axis);
     }
 
     m_t = t;
@@ -132,6 +141,16 @@ struct GridTraversal
   }
 
  private:
+  // The caller's intersection/ROI owns both ends of a clipped interval.
+  // DDA roundoff may move an interior face within the bake's apron, but
+  // must not exit the grid early and leave a piece of the interval unvisited.
+  VISRTX_DEVICE void keepOuterCell(int axis)
+  {
+    if (m_alreadyClipped
+        && unsigned(m_cell[axis] + m_step[axis]) >= unsigned(m_gridDims[axis]))
+      m_tMax[axis] = m_tEnd;
+  }
+
   VISRTX_DEVICE void step(float tNext)
   {
     // The axis with the smallest tMax is the boundary plane being crossed —
@@ -146,25 +165,32 @@ struct GridTraversal
     if (m_tMax.x <= tNext) {
       m_cell.x += m_step.x;
       m_tMax.x += m_tDelta.x;
+      keepOuterCell(0);
     }
     if (m_tMax.y <= tNext) {
       m_cell.y += m_step.y;
       m_tMax.y += m_tDelta.y;
+      keepOuterCell(1);
     }
     if (m_tMax.z <= tNext) {
       m_cell.z += m_step.z;
       m_tMax.z += m_tDelta.z;
+      keepOuterCell(2);
     }
   }
 
   VISRTX_DEVICE void computeCurrentVoxel()
   {
     constexpr float inf = std::numeric_limits<float>::infinity();
-    while (unsigned(m_cell.x) < unsigned(m_gridDims.x)
-        && unsigned(m_cell.y) < unsigned(m_gridDims.y)
-        && unsigned(m_cell.z) < unsigned(m_gridDims.z) && m_t < m_tEnd) {
+    // In the clipped walk keepOuterCell() pins the last plane to m_tEnd,
+    // so no step before the end can leave the grid.
+    while ((m_alreadyClipped
+               || (unsigned(m_cell.x) < unsigned(m_gridDims.x)
+                   && unsigned(m_cell.y) < unsigned(m_gridDims.y)
+                   && unsigned(m_cell.z) < unsigned(m_gridDims.z)))
+        && m_t < m_tEnd) {
       const float tNext = min(m_tMax.x, min(m_tMax.y, m_tMax.z));
-      if (!(tNext < inf))
+      if (!m_alreadyClipped && !(tNext < inf))
         break;
 
       const float t1 = min(tNext, m_tEnd);
@@ -178,7 +204,10 @@ struct GridTraversal
         return;
       }
 
-      m_t = t1;
+      // A rounded first face can precede the clipped entry. Consume the
+      // crossing without moving the beginning of the next span backwards.
+      if (!m_alreadyClipped)
+        m_t = t1;
       step(tNext);
     }
     m_valid = false;
@@ -191,6 +220,7 @@ struct GridTraversal
   vec3 m_tDelta;
   ivec3 m_step;
   float m_t;
+  bool m_alreadyClipped;
   bool m_valid;
 };
 

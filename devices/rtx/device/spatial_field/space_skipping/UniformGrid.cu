@@ -44,6 +44,7 @@
 #include "UniformGridAccessors.h"
 #include "gpu/gpu_math.h"
 #include "gpu/gpu_objects.h"
+#include "gpu/nvdbTraversal.h"
 
 namespace visrtx {
 
@@ -422,6 +423,8 @@ UniformGridData UniformGrid::gpuData() const
   grid.objectBounds = m_objectBounds;
   grid.valueRanges = m_valueRanges;
   grid.nvdbUnionCell = hasLocalNvdbRanges() ? numCells() : 0;
+  if (grid.nvdbUnionCell)
+    grid.nvdbFastRayLimit = nvdbFastRayLimit(grid);
   return grid;
 }
 

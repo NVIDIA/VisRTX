@@ -291,17 +291,38 @@ inline constexpr bool regularNvdbSampler = false;
 template <typename T>
 inline constexpr bool regularNvdbSampler<NvdbRegularSamplerState<T>> = true;
 
-template <typename Base>
+template <typename Base, bool Fast = false>
 struct NvdbMedium : Base
 {
   bool allowLocal{true};
-  VISRTX_DEVICE NvdbTraversal segments(const Ray &ray) const
+  VISRTX_DEVICE auto segments(const Ray &ray) const
   {
     const auto &g = this->field.grid;
-    return NvdbTraversal(
-        ray, g, allowLocal && g.nvdbUnionCell && nvdbRayFitsApron(ray, g));
+    if constexpr (Fast)
+      return GridTraversal(ray, g.dims, g.objectBounds, true);
+    else
+      return NvdbTraversal(
+          ray, g, allowLocal && g.nvdbUnionCell && nvdbRayFitsApron(ray, g));
+  }
+
+  VISRTX_DEVICE void rebase(Ray &ray)
+  {
+    if constexpr (Fast)
+      ray.org += ray.dir * ray.t.lower;
+    else {
+      // Do not let a lossy float rebase evade the original ray's guard.
+      allowLocal = this->field.grid.nvdbUnionCell
+          && nvdbRayFitsApron(ray, this->field.grid);
+      ray.org = vec3(NvdbTraversal::entryPoint(ray));
+    }
   }
 };
+
+// An MDL medium may sample the same field but own a different traversal.
+template <typename Medium>
+inline constexpr bool usesNvdbTraversal = false;
+template <typename Base, bool Fast>
+inline constexpr bool usesNvdbTraversal<NvdbMedium<Base, Fast>> = true;
 
 VISRTX_DEVICE float sampleOpticalFlight(PCGState &rng)
 {
@@ -639,11 +660,9 @@ VISRTX_DEVICE float latticeRayMarchVolume(ScreenSample &ss,
   if (!(dt > 0.f))
     return std::numeric_limits<float>::max();
   const float base = objRay.t.lower;
-  if constexpr (regularNvdbSampler<State>) {
-    // Do not let a lossy float rebase evade the original ray's guard.
-    medium.allowLocal = nvdbRayFitsApron(objRay, medium.field.grid);
-    objRay.org = vec3(NvdbTraversal::entryPoint(objRay));
-  } else
+  if constexpr (usesNvdbTraversal<Medium>)
+    medium.rebase(objRay);
+  else
     objRay.org += base * objRay.dir;
   objRay.t = {0.f, length};
 
@@ -785,22 +804,34 @@ finishMarch:
 }
 
 // Select the classification once per ray segment, outside the tracking loop.
-template <typename State, typename F>
-VISRTX_DEVICE auto withMedium(
-    const VolumeGPUData &v, const SpatialFieldGPUData &field, F evaluate)
+template <typename Base, typename State, typename F>
+VISRTX_DEVICE auto withFieldTraversal(const Ray &ray,
+    const VolumeGPUData &v,
+    const SpatialFieldGPUData &field,
+    F evaluate)
 {
-  if (v.type == VolumeType::PRINCIPLED) {
-    using M = std::conditional_t<regularNvdbSampler<State>,
-        NvdbMedium<PrincipledMedium>,
-        PrincipledMedium>;
-    M medium{v, field};
+  if constexpr (regularNvdbSampler<State>) {
+    if (nvdbFastVolumeRay(ray, field.grid)) {
+      NvdbMedium<Base, true> fast{v, field};
+      return evaluate(fast);
+    }
+    NvdbMedium<Base> precise{v, field};
+    return evaluate(precise);
+  } else {
+    Base medium{v, field};
     return evaluate(medium);
   }
-  using M = std::conditional_t<regularNvdbSampler<State>,
-      NvdbMedium<Tf1DMedium>,
-      Tf1DMedium>;
-  M medium{v, field};
-  return evaluate(medium);
+}
+
+template <typename State, typename F>
+VISRTX_DEVICE auto withMedium(const Ray &ray,
+    const VolumeGPUData &v,
+    const SpatialFieldGPUData &field,
+    F evaluate)
+{
+  if (v.type == VolumeType::PRINCIPLED)
+    return withFieldTraversal<PrincipledMedium, State>(ray, v, field, evaluate);
+  return withFieldTraversal<Tf1DMedium, State>(ray, v, field, evaluate);
 }
 
 template <typename State>
@@ -812,7 +843,7 @@ VISRTX_DEVICE float woodcockSampleDistance(ScreenSample &ss,
     bool &didScatter,
     vec3 *normal)
 {
-  return withMedium<State>(*hit.volume, field, [&](auto &medium) {
+  return withMedium<State>(hit.localRay, *hit.volume, field, [&](auto &medium) {
     return woodcockSampleDistance(
         ss, hit, state, field, albedo, didScatter, normal, medium);
   });
@@ -824,7 +855,7 @@ VISRTX_DEVICE void woodcockRatioTrackTransmittance(ScreenSample &ss,
     const SpatialFieldGPUData &field,
     vec3 &attenuation)
 {
-  withMedium<State>(*hit.volume, field, [&](auto &medium) {
+  withMedium<State>(hit.localRay, *hit.volume, field, [&](auto &medium) {
     woodcockRatioTrackTransmittance(ss, hit, state, field, attenuation, medium);
   });
 }
@@ -835,7 +866,7 @@ VISRTX_DEVICE float latticeRayMarchVolume(ScreenSample &ss,
     const SpatialFieldGPUData &field,
     VolumeMarch &march)
 {
-  return withMedium<State>(*hit.volume, field, [&](auto &medium) {
+  return withMedium<State>(hit.localRay, *hit.volume, field, [&](auto &medium) {
     return latticeRayMarchVolume(ss, hit, state, field, march, medium);
   });
 }

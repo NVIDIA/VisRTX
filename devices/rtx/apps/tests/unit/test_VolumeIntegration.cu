@@ -142,8 +142,124 @@ __global__ void nvdbFaces(int *errors)
   errors[threadIdx.x] = bad;
 }
 
+// Run the production native-medium dispatch, not just its error predicate.
+// The two short walks cross x and z together with y parallel. The long,
+// nondivisible walk needs precise faces; unsafe rays/maps need one full span.
+enum VolumePathCase
+{
+  FastForward,
+  FastReverse,
+  LongGrid,
+  DistantRay,
+  ExtremeRay,
+  UnsafeMap,
+  SubnormalDirection,
+  RoundedEntry,
+  Stationary,
+  NumPathCases
+};
+
+__global__ void nvdbVolumePaths(int *errors)
+{
+  const int test = threadIdx.x;
+  if (test == RoundedEntry) {
+    // The clipped origin is one float below x=1. Projection rounds it
+    // into cell 2, whose reverse face is *behind* the origin. Consume the
+    // crossing without reporting or integrating negative ray distance.
+    const Ray ray{vec3(0x1.fffffep-1f, 0, 0), vec3(-1, 0, 0), {0.f, .5f}};
+    GridTraversal walk(ray, {3, 1, 1}, {vec3(-1), vec3(2)}, true);
+    errors[test] = !walk.valid() || walk.cellIndex != 1 || walk.tEntry != 0.f
+        || walk.tExit != .5f;
+    if (walk.valid())
+      walk.next();
+    errors[test] += walk.valid();
+    return;
+  }
+  if (test == Stationary) {
+    // No moving axis, hence no interior face; the clipped segment still
+    // belongs to the cell at the origin, just as with the precise walker.
+    const Ray ray{vec3(1.5f, .5f, 2.5f), vec3(0.f), {2.f, 4.f}};
+    GridTraversal walk(ray, {3, 3, 3}, {vec3(0), vec3(3)}, true);
+    errors[test] = !walk.valid() || walk.cellIndex != 19 || walk.tEntry != 2.f
+        || walk.tExit != 4.f;
+    if (walk.valid())
+      walk.next();
+    errors[test] += walk.valid();
+    return;
+  }
+  const bool reverse = test == FastReverse;
+  const bool whole =
+      test == ExtremeRay || test == UnsafeMap || test == SubnormalDirection;
+  const int cells = test == LongGrid ? 513 : reverse ? 37 : 4;
+  const float width = test == LongGrid ? 4097.f : reverse ? 289.f : 32.f;
+  const float back = test == ExtremeRay ? 0x1p24f
+      : test == DistantRay              ? 32768.f
+                                        : 4.f;
+  SpatialFieldGPUData field{};
+  auto &g = field.grid;
+  g.dims = {cells, 1, cells};
+  g.objectBounds = {vec3(0), vec3(width, 8, width)};
+  g.nvdbUnionCell = test == UnsafeMap ? 0 : cells * cells;
+  g.nvdbFastRayLimit = nvdbFastRayLimit(g);
+  VolumeGPUData volume{};
+  volume.type = VolumeType::TF1D;
+  volume.data.tf1d.oneOverUnitDistance = 1.f;
+  const float start = reverse ? width + back : -back;
+  const float d = reverse ? -1.f : 1.f;
+  const float dy = test == SubnormalDirection ? __uint_as_float(1u) : 0.f;
+  const Ray ray{
+      vec3(start, 4, start), vec3(d, dy, d), {back + .25f, back + width - .5f}};
+  errors[test] = detail::withMedium<NvdbRegularSamplerState<float>>(
+      ray, volume, field, [&](auto &medium) {
+        auto walk = medium.segments(ray);
+        const bool fast = std::is_same_v<decltype(walk), GridTraversal>;
+        int bad = fast != (test == FastForward || reverse);
+        // The special TF march must preserve full authored opacity, not use
+        // the finite majorant used for tracking the very same sample.
+        using Medium = std::decay_t<decltype(medium)>;
+        if constexpr (Medium::event == VolumeEvent::Appearance) {
+          typename Medium::Sample opaque{vec3(1), 16.f, 1.f};
+          bad += !isinf(medium.marchOpticalDepth(opaque, 1.f));
+        }
+        int count = 0;
+        float end = ray.t.lower;
+        for (; walk.valid(); walk.next(), ++count) {
+          const int i = reverse ? cells - 1 - count : count;
+          const auto cell = whole ? g.nvdbUnionCell : size_t(i * (cells + 1));
+          const float face = whole
+              ? ray.t.upper
+              : fminf(ray.t.upper,
+                    float(back + double(width) * (count + 1) / cells));
+          // Only the nondivisible fast walk may displace an internal face.
+          const float apron = reverse ? .25f * width / (8 * cells) : 0.f;
+          bad += walk.cellIndex != cell || walk.tEntry != end
+              || fabsf(walk.tExit - face) > apron
+              || !(walk.tEntry < walk.tExit);
+          end = walk.tExit;
+        }
+        return bad + (count != (whole ? 1 : cells)) + (end != ray.t.upper);
+      });
+}
+
 bool checkNvdbCoverage()
 {
+  int *paths = nullptr, bad[NumPathCases]{};
+  if (cudaMalloc(&paths, sizeof(bad)) != cudaSuccess)
+    return false;
+  nvdbVolumePaths<<<1, NumPathCases>>>(paths);
+  const auto status =
+      cudaMemcpy(bad, paths, sizeof(bad), cudaMemcpyDeviceToHost);
+  cudaFree(paths);
+  if (status != cudaSuccess)
+    return false;
+  for (int i = 0; i < NumPathCases; ++i) {
+    if (bad[i]) {
+      fprintf(
+          stderr, "NanoVDB volume path case %d: %d mismatches\n", i, bad[i]);
+      return false;
+    }
+  }
+  printf("NanoVDB volume paths: %d cases passed\n", int(NumPathCases));
   int *errors = nullptr, host[4]{};
   if (cudaMalloc(&errors, sizeof(host)) != cudaSuccess)
     return false;
