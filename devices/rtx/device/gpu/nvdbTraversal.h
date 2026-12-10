@@ -102,25 +102,37 @@ VISRTX_DEVICE bool nvdbFastVolumeRay(const Ray &ray, const UniformGridData &g)
 }
 
 // Clipped uniform-grid traversal. Face times are offsets from a single
-// double entry point. Order faces and step all tied axes in double. Only
-// sampler intervals are narrowed; the bake apron covers displaced faces.
-class NvdbTraversal
+// double entry point. Order faces and step all tied axes in double. Volume
+// samplers use float spans; nearest isosurfaces retain the exact face bounds.
+template <typename Depth>
+class BasicNvdbTraversal
 {
  public:
   size_t cellIndex{0};
-  float tEntry, tExit;
+  Depth tEntry, tExit;
   int crossedAxis{0};
 
-  VISRTX_DEVICE NvdbTraversal(box1 interval,
+  VISRTX_DEVICE BasicNvdbTraversal(Depth begin,
+      Depth end,
       glm::dvec3 entry,
       glm::dvec3 direction,
       glm::dvec3 lo,
       glm::dvec3 width,
-      ivec3 dims);
-  VISRTX_DEVICE NvdbTraversal(
+      ivec3 dims,
+      bool local = true,
+      size_t unionCell = 0);
+  VISRTX_DEVICE BasicNvdbTraversal(box1 interval,
+      glm::dvec3 entry,
+      glm::dvec3 direction,
+      glm::dvec3 lo,
+      glm::dvec3 width,
+      ivec3 dims)
+      : BasicNvdbTraversal(
+            interval.lower, interval.upper, entry, direction, lo, width, dims)
+  {}
+  VISRTX_DEVICE BasicNvdbTraversal(
       const Ray &ray, const UniformGridData &g, bool local);
   VISRTX_DEVICE static glm::dvec3 entryPoint(const Ray &ray);
-  VISRTX_DEVICE ivec3 cell() const { return m_cell; }
   VISRTX_DEVICE bool valid() const;
   VISRTX_DEVICE void next();
 
@@ -133,27 +145,38 @@ class NvdbTraversal
   VISRTX_DEVICE void updateFace(int a);
   VISRTX_DEVICE void step();
   VISRTX_DEVICE void findExit();
-  box1 m_interval;
+  Depth m_begin, m_end;
   ivec3 m_dims, m_cell, m_step;
   glm::dvec3 m_entry, m_width, m_invDir, m_face;
 };
 
 // Inlined definitions ////////////////////////////////////////////////////////
 
-VISRTX_DEVICE NvdbTraversal::NvdbTraversal(box1 interval,
+template <typename Depth>
+VISRTX_DEVICE BasicNvdbTraversal<Depth>::BasicNvdbTraversal(Depth begin,
+    Depth end,
     glm::dvec3 entry,
     glm::dvec3 direction,
     glm::dvec3 lo,
     glm::dvec3 width,
-    ivec3 dims)
-    : tEntry(interval.lower), tExit(interval.lower), m_interval(interval)
+    ivec3 dims,
+    bool local,
+    size_t unionCell)
+    : tEntry(begin), tExit(local ? begin : end), m_begin(begin), m_end(end)
 {
-  initialize(entry, direction, lo, width, dims);
+  if (local)
+    initialize(entry, direction, lo, width, dims);
+  else
+    cellIndex = unionCell;
 }
 
-VISRTX_DEVICE NvdbTraversal::NvdbTraversal(
+template <typename Depth>
+VISRTX_DEVICE BasicNvdbTraversal<Depth>::BasicNvdbTraversal(
     const Ray &ray, const UniformGridData &g, bool local)
-    : tEntry(ray.t.lower), tExit(ray.t.upper), m_interval(ray.t)
+    : tEntry(ray.t.lower),
+      tExit(ray.t.upper),
+      m_begin(ray.t.lower),
+      m_end(ray.t.upper)
 {
   if (local)
     initialize(entryPoint(ray),
@@ -165,7 +188,8 @@ VISRTX_DEVICE NvdbTraversal::NvdbTraversal(
     cellIndex = g.nvdbUnionCell;
 }
 
-VISRTX_DEVICE void NvdbTraversal::initialize(glm::dvec3 entry,
+template <typename Depth>
+VISRTX_DEVICE void BasicNvdbTraversal<Depth>::initialize(glm::dvec3 entry,
     glm::dvec3 direction,
     glm::dvec3 lo,
     glm::dvec3 width,
@@ -184,26 +208,30 @@ VISRTX_DEVICE void NvdbTraversal::initialize(glm::dvec3 entry,
   findExit();
 }
 
-VISRTX_DEVICE glm::dvec3 NvdbTraversal::entryPoint(const Ray &ray)
+template <typename Depth>
+VISRTX_DEVICE glm::dvec3 BasicNvdbTraversal<Depth>::entryPoint(const Ray &ray)
 {
   return glm::dvec3(ray.org) + double(ray.t.lower) * glm::dvec3(ray.dir);
 }
 
-VISRTX_DEVICE bool NvdbTraversal::valid() const
+template <typename Depth>
+VISRTX_DEVICE bool BasicNvdbTraversal<Depth>::valid() const
 {
   return tEntry < tExit;
 }
 
-VISRTX_DEVICE void NvdbTraversal::next()
+template <typename Depth>
+VISRTX_DEVICE void BasicNvdbTraversal<Depth>::next()
 {
   tEntry = tExit;
-  if (tEntry < m_interval.upper) {
+  if (tEntry < m_end) {
     step();
     findExit();
   }
 }
 
-VISRTX_DEVICE void NvdbTraversal::updateFace(int a)
+template <typename Depth>
+VISRTX_DEVICE void BasicNvdbTraversal<Depth>::updateFace(int a)
 {
   const int nextCell = m_cell[a] + m_step[a];
   // Clipping owns both ends, not a reconstructed outer grid face.
@@ -215,7 +243,8 @@ VISRTX_DEVICE void NvdbTraversal::updateFace(int a)
   }
 }
 
-VISRTX_DEVICE void NvdbTraversal::step()
+template <typename Depth>
+VISRTX_DEVICE void BasicNvdbTraversal<Depth>::step()
 {
   crossedAxis = m_face.y < m_face.x ? 1 : 0;
   if (m_face.z < m_face[crossedAxis])
@@ -228,11 +257,12 @@ VISRTX_DEVICE void NvdbTraversal::step()
     }
 }
 
-VISRTX_DEVICE void NvdbTraversal::findExit()
+template <typename Depth>
+VISRTX_DEVICE void BasicNvdbTraversal<Depth>::findExit()
 {
-  while (tEntry < m_interval.upper) {
+  while (tEntry < m_end) {
     const double face = fmin(m_face.x, fmin(m_face.y, m_face.z));
-    tExit = float(fmin(double(m_interval.upper), m_interval.lower + face));
+    tExit = Depth(fmin(double(m_end), m_begin + face));
     if (tExit > tEntry) {
       cellIndex = size_t(m_cell.x)
           + size_t(m_dims.x)
@@ -242,5 +272,8 @@ VISRTX_DEVICE void NvdbTraversal::findExit()
     step();
   }
 }
+
+using NvdbTraversal = BasicNvdbTraversal<float>;
+using NvdbIsoTraversal = BasicNvdbTraversal<double>;
 
 } // namespace visrtx
