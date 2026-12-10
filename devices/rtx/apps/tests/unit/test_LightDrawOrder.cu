@@ -57,6 +57,36 @@ VISRTX_DEVICE int checkMediumPowerDraws()
   return failures;
 }
 
+// Stretch and reflect x. The world-space solid-angle density changes by
+// |A*d|^3 / 2 for A = diag(-2,1,1), independent of any common scale.
+VISRTX_DEVICE int checkMediumHDRITransform(const LightGPUData &ld)
+{
+  RandState seed;
+  pcg_init(&seed, 42, 7);
+  auto rs = seed;
+  const auto local = detail::sampleHDRILight<true>(ld, mat4(1), rs);
+  const vec3 stretched = local.dir * vec3(-2, 1, 1);
+  const float len = length(stretched);
+  const float expectedPdf = local.pdf * len * len * len / 2.f;
+  int failures = 0;
+  for (float scale : {1.f, 1e13f}) {
+    mat4 transform(1);
+    transform[0][0] = -2.f * scale;
+    transform[1][1] = transform[2][2] = scale;
+    rs = seed;
+    const auto sample = detail::sampleHDRILight<true>(ld, transform, rs);
+    if (different(normalize(sample.dir), stretched / len) || !(sample.pdf > 0.f)
+        || !(fabsf(sample.pdf - expectedPdf) < expectedPdf * 1e-5f)) {
+      printf("medium HDRI scale %g: pdf %g, expected %g\n",
+          scale,
+          sample.pdf,
+          expectedPdf);
+      ++failures;
+    }
+  }
+  return failures;
+}
+
 VISRTX_GLOBAL void checkLightDraws(
     int *failures, cudaTextureObject_t texture, const float *cdf)
 {
@@ -97,6 +127,7 @@ VISRTX_GLOBAL void checkLightDraws(
   ld.hdri.radiance = texture;
   ld.hdri.xfm = mat3(1);
   ld.hdri.scale = ld.hdri.pdfWeight = 1.f;
+  f += checkMediumHDRITransform(ld);
   const auto hdri = detail::sampleHDRILight(ld, mat4(1), rs);
   const float x = (col > .5f ? 1.f : 0.f) + jitterU;
   const float y = (row > .5f ? 1.f : 0.f) + jitterV;

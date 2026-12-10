@@ -353,6 +353,31 @@ int compareSky(const Image &sample, const Image &whiteSky, Vec3 scale)
   return failures;
 }
 
+// The unit and scaled instances of the same hidden sky must illuminate the
+// slab identically. Committing the scene restarts the frame's sample sequence.
+int scaledSky(Scene &s, anari::Light env, double identity)
+{
+  auto d = s.d;
+  auto group = anari::newObject<anari::Group>(d);
+  auto inst = anari::newObject<anari::Instance>(d, "transform");
+  const ObjectOwner groupOwner(d, group), instOwner(d, inst);
+  anari::setParameterArray1D(d, group, "light", &env, 1);
+  anari::commitParameters(d, group);
+  anari::setParameter(d, inst, "group", group);
+  constexpr float k = 1e13f;
+  const Mat4 m{k, 0, 0, 0, 0, k, 0, 0, 0, 0, k, 0, 0, 0, 0, 1};
+  anariSetParameter(d, inst, "transform", ANARI_FLOAT32_MAT4, m.data());
+  anari::commitParameters(d, inst);
+  const anari::Instance instances[] = {s.instance, inst};
+  anari::setParameterArray1D(d, s.world, "instance", instances, 2);
+  anari::commitParameters(d, s.world);
+  const int failures =
+      near("uniformly scaled HDRI", meanRed(s), identity, 1e-5);
+  anari::setParameterArray1D(d, s.world, "instance", &s.instance, 1);
+  anari::commitParameters(d, s.world);
+  return failures;
+}
+
 // Camera and light meet in the unit-thickness slab. The same hidden white
 // HDRI is a full-sphere reference even with non-isotropic phase and shadows.
 int ambientSlab(anari::Device d, const char *mode)
@@ -411,6 +436,8 @@ int ambientSlab(anari::Device d, const char *mode)
         "attenuated sky integral", reference, blocked ? .5 * open : open, .008);
     anari::unsetParameter(d, s.world, "light");
     anari::commitParameters(d, s.world);
+    if (!blocked)
+      failures += scaledSky(s, env, reference);
     printf("%s %s sky, hidden HDRI %g\n",
         mode,
         blocked ? "half" : "full",

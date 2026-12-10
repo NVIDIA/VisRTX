@@ -863,7 +863,7 @@ VISRTX_DEVICE LightSample sampleHDRILight(const LightGPUData &ld,
   // Transform spherical direction to world space
   // ld.hdri.xfm is orthogonal, so we can use right-hand multiplication
   // instead of explicitly transposing/inverting the matrix
-  ls.dir = xfmVec(xfm, sphericalCoordsToDirection(thetaPhi) * ld.hdri.xfm);
+  const vec3 localDir = sphericalCoordsToDirection(thetaPhi) * ld.hdri.xfm;
   ls.radiance = radiance * ld.hdri.scale * ld.color;
   if constexpr (FullSupport) {
     const float py =
@@ -873,13 +873,19 @@ VISRTX_DEVICE LightSample sampleHDRILight(const LightGPUData &ld,
         + (1.f - uniformFraction) * px * py * float(ld.hdri.size.x)
             * float(ld.hdri.size.y);
     // UV -> local solid angle, then d -> normalize(A*d) in world space.
-    const float len = length(ls.dir);
-    const float jacobian =
-        kTwoPi * kPi * sinf(thetaPhi.x) * fabsf(glm::determinant(mat3(xfm)));
-    ls.pdf = jacobian > 0.f ? pdfUV * len * len * len / jacobian : 0.f;
+    // A common scale cancels in |A*d|^3 / |det A|, but either cubic can
+    // overflow or underflow in float before division. Keep both in double.
+    const glm::dmat3 A(xfm);
+    const glm::dvec3 worldDir = A * glm::dvec3(localDir);
+    const double len = length(worldDir);
+    const double jacobian =
+        kTwoPi * kPi * sinf(thetaPhi.x) * fabs(glm::determinant(A));
+    ls.pdf = jacobian > 0. ? float(pdfUV * len * len * len / jacobian) : 0.f;
+    ls.dir = len > 0. ? vec3(worldDir / len) : vec3(0.f);
     ls.dist = std::numeric_limits<float>::infinity();
   } else {
     // Preserve the existing surface sampling/MIS convention.
+    ls.dir = xfmVec(xfm, localDir);
     ls.dist = 1e20f;
     ls.pdf = dot(radiance, {0.2126f, 0.7152f, 0.0722f}) * ld.hdri.pdfWeight;
   }
