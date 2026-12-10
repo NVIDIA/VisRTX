@@ -179,6 +179,29 @@ int testPreviewTransport(anari::Device d)
   return failures;
 }
 
+int testTinyUnitOpacity(anari::Device d, const char *mode)
+{
+  Scene s(d, mode, {64, 64});
+  anari::setParameter(d, s.renderer, "pixelSamples", 1);
+  anari::commitParameters(d, s.renderer);
+
+  // Every ray crosses one world unit. With alpha == unitDistance << 1,
+  // optical depth is 1 to float precision, not zero. Over transparent black,
+  // both the red radiance and coverage are 1 - exp(-1).
+  constexpr float unitDistance = 1e-8f;
+  const float coverage = 1.f - std::exp(-1.f);
+  printf("%s, unitDistance=1e-8:\n", mode);
+  slab(s, 2, RED, unitDistance, unitDistance);
+  // For 4096 Quality paths the standard error is about 0.0075.
+  int failures =
+      check("tiny unit opacity", s.render(), {coverage, 0, 0, coverage});
+  slab(s, 2, RED, 0.f, unitDistance);
+  failures += check("zero unit opacity", s.render(), {}, 1e-6f);
+  slab(s, 2, RED, 1.f, unitDistance);
+  failures += check("saturated unit opacity", s.render(), {1, 0, 0, 1}, 1e-6f);
+  return failures;
+}
+
 int testAmbientIsolation(anari::Device d, const char *mode)
 {
   Scene s(d, mode, {32, 32});
@@ -273,8 +296,10 @@ int main()
   int failures = testLayers(d);
   failures += testSurfacePaths(d);
   failures += testPreviewTransport(d);
-  for (const char *mode : {"interactive", "quality"})
+  for (const char *mode : {"interactive", "quality"}) {
+    failures += testTinyUnitOpacity(d, mode);
     failures += testAmbientIsolation(d, mode);
+  }
   printf("TF1D appearance: %d failure(s)\n", failures);
   return failures ? 1 : 0;
 }
