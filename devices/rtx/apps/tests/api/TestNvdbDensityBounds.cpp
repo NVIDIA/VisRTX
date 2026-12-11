@@ -294,7 +294,111 @@ auto sheet(int n)
   return nanovdb::tools::createNanoGrid(grid);
 }
 
-bool longSheet(anari::Device d, const char *renderer)
+void setSheetIsosurface(Scene &s, anari::SpatialField field)
+{
+  auto d = s.d;
+  auto g = anari::newObject<anari::Geometry>(d, "isosurface");
+  anari::setParameter(d, g, "field", field);
+  anari::setParameter(d, g, "isovalue", .45f);
+  anari::commitParameters(d, g);
+  auto m = anari::newObject<anari::Material>(d, "matte");
+  anari::commitParameters(d, m);
+  auto surface = anari::newObject<anari::Surface>(d);
+  anari::setAndReleaseParameter(d, surface, "geometry", g);
+  anari::setAndReleaseParameter(d, surface, "material", m);
+  anari::commitParameters(d, surface);
+  anari::unsetParameter(d, s.world, "instance");
+  anari::setParameterArray1D(d, s.world, "surface", &surface, 1);
+  anari::release(d, surface);
+  anari::commitParameters(d, s.world);
+}
+
+bool shearedSheetNormal(anari::Device d)
+{
+  Scene s(d, "interactive", {1, 1});
+  anari::setParameter(d, s.renderer, "pixelSamples", 1);
+  anari::commitParameters(d, s.renderer);
+  auto field = anari::newObject<anari::SpatialField>(d, "nanovdb");
+  const ObjectOwner owner(d, field);
+  auto handle = layer(true, 1);
+  anari::setParameterArray1D(d,
+      field,
+      "data",
+      static_cast<const uint8_t *>(handle.data()),
+      handle.bufferSize());
+  anari::setParameter(d, field, "filter", "nearest");
+  anari::commitParameters(d, field);
+  setSheetIsosurface(s, field);
+
+  // The layer's x tangent is (.125, 0, .165). Both z faces are normal
+  // to that tangent and to the y axis, and face the incident ray.
+  const float len = std::hypot(.125f, .165f);
+  for (float sign : {1.f, -1.f}) {
+    anari::setParameter(d, s.camera, "direction", Vec3{0, 0, sign});
+    anari::setParameter(
+        d, s.camera, "position", Vec3{0, 0, sign > 0 ? 0.f : 16.f});
+    anari::commitParameters(d, s.camera);
+    const auto image = s.render();
+    const auto &n = image.normal[0];
+    if (!(image.depth[0] < 16.f && std::abs(n[0] - sign * .165f / len) < .001f
+            && std::abs(n[1]) < .001f
+            && std::abs(n[2] + sign * .125f / len) < .001f)) {
+      printf("sheared sheet direction=%g depth=%g normal=(%g,%g,%g)\n",
+          sign,
+          image.depth[0],
+          n[0],
+          n[1],
+          n[2]);
+      return false;
+    }
+  }
+  return true;
+}
+
+bool checkSheetHits(Scene &s,
+    int n,
+    bool cell,
+    float setback,
+    bool reverse,
+    bool nearest = false)
+{
+  const auto image = s.render();
+  int bad = 0;
+  // Column through x=12. On the low y edge the sheet amplitude grows from
+  // zero to one across one voxel. Bound subpixel jitter by both row limits;
+  // omit only threshold-straddling rows. y=16 is the ROI's upper boundary.
+  for (int row = 0; row < 96; ++row) {
+    auto amplitude = [&](double y) {
+      const double i = cell ? y - .5 : y * 23. / 24.;
+      const double a = nearest ? double(i >= 3.5) : std::clamp(i - 3., 0., 1.);
+      return y >= 16. ? 0. : a;
+    };
+    const double a = amplitude(row * .25),
+                 b = amplitude(std::nextafter((row + 1) * .25, 0.));
+    const double depth = image.depth[96 * row + 48];
+    if (std::max(a, b) < .45) {
+      bad += !(depth > 1.e10);
+    } else if (std::min(a, b) > .45) {
+      auto firstHit = [&](double amp) {
+        const double halfWidth = nearest ? .5 : 1. - .45 / amp;
+        const double index = (n - 7) + (reverse ? halfWidth : -halfWidth);
+        const double z = cell ? index + .5 : index * n / (n - 1);
+        return setback + (reverse ? n - z : z);
+      };
+      bad += !(firstHit(b) - .012 <= depth && depth <= firstHit(a) + .012);
+    }
+  }
+  printf("iso n=%d cell=%d setback=%g reverse=%d bad rows=%d center=%g\n",
+      n,
+      cell,
+      setback,
+      reverse,
+      bad,
+      image.depth[96 * 48 + 48]);
+  return bad == 0;
+}
+
+bool longSheet(anari::Device d, const char *renderer, bool iso)
 {
   Scene s(d, renderer, {96, 96}, "principled");
   auto field = anari::newObject<anari::SpatialField>(d, "nanovdb");
@@ -307,7 +411,7 @@ bool longSheet(anari::Device d, const char *renderer)
   anari::setParameter(d, s.renderer, "ambientRadiance", 0.f);
   anari::setParameter(d, s.renderer, "volumeSamplingRate", 4.f);
   anari::commitParameters(d, s.renderer);
-  anari::setParameter(d, s.camera, "height", 1.f);
+  anari::setParameter(d, s.camera, "height", iso ? 24.f : 1.f);
   bool ok = true;
   for (int n : {3968, 3969, 4097}) {
     auto handle = sheet(n);
@@ -319,50 +423,81 @@ bool longSheet(anari::Device d, const char *renderer)
     for (bool cell : {true, false}) {
       anari::setParameter(d, field, "dataCentering", cell ? "cell" : "node");
       anari::setParameter(d, field, "filter", "linear");
-      // Crop the upper y half of the sheet.
+      // Crop the upper y half of the sheet. The ROI plane is exactly a row
+      // boundary; neither a skipped cell nor an iso brick may extend it.
       const Box3 roi{Vec3{0, 0, 0}, Vec3{24, 16, float(n)}};
       anariSetParameter(d, field, "roi", ANARI_FLOAT32_BOX3, roi.data());
       anari::commitParameters(d, field);
+      if (iso)
+        setSheetIsosurface(s, field);
       for (float setback : {2.f, 2048.f}) {
         anari::setParameter(d, s.camera, "direction", Vec3{0, 0, 1});
         anari::setParameter(d, s.camera, "position", Vec3{12, 12, -setback});
         anari::commitParameters(d, s.camera);
-        const auto image = s.render();
-        double transmission = 0.;
-        for (const auto &c : image.color)
-          transmission += c[0];
-        transmission /= image.color.size();
-        const double expected = std::exp(-(cell ? 1. : double(n) / (n - 1)));
-        if (std::string(renderer) == "quality") {
-          // One fixed first-frame sample per pixel. A real collision owns
-          // the volume ID, even though its zero albedo yields black. The
-          // 5-sigma binomial tolerance is at most .027 for 9216 paths.
-          const auto hits =
-              std::count(image.object.begin(), image.object.end(), 71u);
-          const double p = 1. - expected;
-          const double rate = double(hits) / image.object.size();
-          printf("accepted Quality hits %zu/%zu expected p=%g\n",
-              size_t(hits),
-              image.object.size(),
-              p);
-          ok &= std::abs(rate - p)
-              < 5. * std::sqrt(p * (1. - p) / image.object.size());
+        if (!iso) {
+          const auto image = s.render();
+          double transmission = 0.;
+          for (const auto &c : image.color)
+            transmission += c[0];
+          transmission /= image.color.size();
+          const double expected = std::exp(-(cell ? 1. : double(n) / (n - 1)));
+          if (std::string(renderer) == "quality") {
+            // One fixed first-frame sample per pixel. A real collision owns
+            // the volume ID, even though its zero albedo yields black. The
+            // 5-sigma binomial tolerance is at most .027 for 9216 paths.
+            const auto hits =
+                std::count(image.object.begin(), image.object.end(), 71u);
+            const double p = 1. - expected;
+            const double rate = double(hits) / image.object.size();
+            printf("accepted Quality hits %zu/%zu expected p=%g\n",
+                size_t(hits),
+                image.object.size(),
+                p);
+            ok &= std::abs(rate - p)
+                < 5. * std::sqrt(p * (1. - p) / image.object.size());
+          }
+          visrtx::VolumeGPUData vol{};
+          visrtx::SpatialFieldGPUData f;
+          if (!publishedGuide(s, vol, f))
+            return false;
+          printf("%s n=%d cell=%d setback=%g bins=%d T=%g expected=%g\n",
+              renderer,
+              n,
+              cell,
+              setback,
+              f.grid.dims.z,
+              transmission,
+              expected);
+          ok &= f.grid.dims.z == (n + 7) / 8
+              && vol.data.principled.globalDensityMax < 0.f
+              && std::abs(transmission - expected) < .03;
+        } else {
+          ok &= checkSheetHits(s, n, cell, setback, false);
+          anari::setParameter(d, s.camera, "direction", Vec3{0, 0, -1});
+          anari::setParameter(
+              d, s.camera, "position", Vec3{12, 12, n + setback});
+          anari::commitParameters(d, s.camera);
+          ok &= checkSheetHits(s, n, cell, setback, true);
         }
-        visrtx::VolumeGPUData vol{};
-        visrtx::SpatialFieldGPUData f;
-        if (!publishedGuide(s, vol, f))
-          return false;
-        printf("%s n=%d cell=%d setback=%g bins=%d T=%g expected=%g\n",
-            renderer,
-            n,
-            cell,
-            setback,
-            f.grid.dims.z,
-            transmission,
-            expected);
-        ok &= f.grid.dims.z == (n + 7) / 8
-            && vol.data.principled.globalDensityMax < 0.f
-            && std::abs(transmission - expected) < .03;
+      }
+      if (iso && n == 4097) {
+        anari::setParameter(d, field, "filter", "nearest");
+        anari::commitParameters(d, field);
+        ok &= checkSheetHits(s, n, cell, 2048.f, true, true);
+        anari::setParameter(d, s.camera, "direction", Vec3{0, 0, 1});
+        anari::setParameter(d, s.camera, "position", Vec3{12, 12, -2048});
+        anari::commitParameters(d, s.camera);
+        ok &= checkSheetHits(s, n, cell, 2048.f, false, true);
+        // Start *inside* the plateau, one eighth voxel past its front.
+        // A backstep across the ROI would invent a hit at the clip plane.
+        Box3 inside = roi;
+        const double width = cell ? 1. : double(n) / (n - 1);
+        const double front = cell ? n - 7. : (n - 7.5) * width;
+        inside[0][2] = float(front + .125 * width);
+        anariSetParameter(d, field, "roi", ANARI_FLOAT32_BOX3, inside.data());
+        anari::commitParameters(d, field);
+        const double depth = s.render().depth[96 * 48 + 48];
+        ok &= std::abs(depth - (2048. + front + width)) < .012;
       }
     }
   }
@@ -378,7 +513,9 @@ int main()
   ok &= run(d, "interactive");
   ok &= tfLayer(d, "quality");
   ok &= tfLayer(d, "interactive");
-  ok &= longSheet(d, "quality");
-  ok &= longSheet(d, "interactive");
+  ok &= longSheet(d, "quality", false);
+  ok &= longSheet(d, "interactive", false);
+  ok &= longSheet(d, "interactive", true);
+  ok &= shearedSheetNormal(d);
   return ok ? 0 : 1;
 }
