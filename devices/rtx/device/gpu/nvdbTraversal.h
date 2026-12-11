@@ -58,6 +58,12 @@ class NvdbTraversal
   float tEntry, tExit;
   int crossedAxis{0};
 
+  VISRTX_DEVICE NvdbTraversal(box1 interval,
+      glm::dvec3 entry,
+      glm::dvec3 direction,
+      glm::dvec3 lo,
+      glm::dvec3 width,
+      ivec3 dims);
   VISRTX_DEVICE NvdbTraversal(
       const Ray &ray, const UniformGridData &g, bool local);
   VISRTX_DEVICE static glm::dvec3 entryPoint(const Ray &ray);
@@ -79,6 +85,17 @@ class NvdbTraversal
 };
 
 // Inlined definitions ////////////////////////////////////////////////////////
+
+VISRTX_DEVICE NvdbTraversal::NvdbTraversal(box1 interval,
+    glm::dvec3 entry,
+    glm::dvec3 direction,
+    glm::dvec3 lo,
+    glm::dvec3 width,
+    ivec3 dims)
+    : tEntry(interval.lower), tExit(interval.lower), m_interval(interval)
+{
+  initialize(entry, direction, lo, width, dims);
+}
 
 VISRTX_DEVICE NvdbTraversal::NvdbTraversal(
     const Ray &ray, const UniformGridData &g, bool local)
