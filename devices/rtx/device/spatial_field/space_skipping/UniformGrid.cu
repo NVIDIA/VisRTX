@@ -123,10 +123,10 @@ __global__ void computeOpacityBoundsGPU(float2 *opacityBounds,
 // discrepancy from iMin + u*N is linear, so its extrema are at the two ends.
 // Reflections, shears, rotations and coarse float coordinates take the global
 // union. Ray-dependent errors are separately bounded by nvdbRayFitsApron.
-static bool nvdbBinsAligned(const nanovdb::GridMetaData &grid, box3 bounds)
+static bool nvdbBinsAligned(const NvdbDomain &grid, box3 bounds)
 {
-  const auto &map = grid.map();
-  const auto &bbox = grid.indexBBox();
+  const auto &map = grid.map;
+  const auto &bbox = grid.indexBounds;
   constexpr double eps = std::numeric_limits<float>::epsilon();
   for (int i = 0; i < 3; ++i) {
     const double inv = map.mInvMatF[4 * i];
@@ -269,7 +269,7 @@ void UniformGrid::init(ivec3 dims, box3 objectBounds)
 }
 
 bool UniformGrid::computeValueRanges(
-    const SpatialFieldGPUData &sfgd, const nanovdb::GridMetaData *regularNvdb)
+    const SpatialFieldGPUData &sfgd, const NvdbDomain *regularNvdb)
 {
   m_densityRanges = DensityRanges::Unavailable;
   m_densityMax = -1.f;

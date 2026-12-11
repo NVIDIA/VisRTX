@@ -36,12 +36,18 @@
 
 namespace visrtx {
 
+struct NvdbDomain
+{
+  const nanovdb::Map &map;
+  const nanovdb::CoordBBox &indexBounds;
+};
+
 struct UniformGrid
 {
   void init(ivec3 dims, box3 objectBounds);
 
   bool computeValueRanges(const SpatialFieldGPUData &sfgd,
-      const nanovdb::GridMetaData *regularNvdb = nullptr);
+      const NvdbDomain *regularNvdb = nullptr);
 
   // Return a conservative positive-density upper bound. Local ranges are
   // usable only when the baked cell partition matches object-space traversal.

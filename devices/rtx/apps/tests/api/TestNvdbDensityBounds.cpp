@@ -5,9 +5,28 @@
 #include <nanovdb/tools/CreateNanoGrid.h>
 #include "VolumeIntervalTestScene.h"
 #include "volume/Volume.h"
+#include <atomic>
+#include <cstring>
 
 namespace {
 using namespace visrtx::volumetest;
+
+std::atomic<unsigned> gridCopyWarnings{0};
+
+void status(const void *user,
+    ANARIDevice device,
+    ANARIObject source,
+    ANARIDataType type,
+    ANARIStatusSeverity severity,
+    ANARIStatusCode code,
+    const char *message)
+{
+  if (severity == ANARI_SEVERITY_PERFORMANCE_WARNING
+      && type == ANARI_SPATIAL_FIELD && std::strstr(message, "NanoVDB"))
+    ++gridCopyWarnings;
+  visrtx::fogtest::exitOnErrorStatus(
+      user, device, source, type, severity, code, message);
+}
 
 // Non-divisible dimensions and mixed-sign offsets. The thin layer moves
 // several macrocells on edit. Corner pins determine the active domain only.
@@ -173,6 +192,51 @@ bool run(anari::Device d, const char *renderer)
         // continuous slab. Allow its small deterministic quadrature bias.
         ok &= std::abs(mean - expected) < .018;
         ok &= checkGuide(s, *handle.grid<float>(), cell, nearest, shear);
+        if (!shear && cell && !nearest && std::string(renderer) == "quality") {
+          for (uint64_t offset : {NANOVDB_DATA_ALIGNMENT, 1}) {
+            const bool aligned = offset == NANOVDB_DATA_ALIGNMENT;
+            const auto warningsBefore = gridCopyWarnings.load();
+            const auto bytes = handle.bufferSize();
+            uint8_t *allocation = nullptr;
+            if (cudaMalloc(&allocation, offset + bytes) != cudaSuccess)
+              return false;
+            auto array = anariNewArray1D(
+                d,
+                allocation,
+                [](const void *, const void *p) {
+                  cudaFree(const_cast<void *>(p));
+                },
+                nullptr,
+                ANARI_UINT8,
+                offset + bytes);
+            const ObjectOwner arrayOwner(d, array);
+            if (cudaMemcpy(allocation + offset,
+                    handle.data(),
+                    bytes,
+                    cudaMemcpyHostToDevice)
+                != cudaSuccess)
+              return false;
+            anari::setParameter(d, array, "begin", offset);
+            anari::commitParameters(d, array);
+            anari::setParameter(d, field, "data", array);
+            anari::commitParameters(d, field);
+            const double deviceMean = meanRed(s);
+            visrtx::VolumeGPUData vol{};
+            visrtx::SpatialFieldGPUData gpuField;
+            const auto warnings = gridCopyWarnings.load() - warningsBefore;
+            if (warnings != (aligned ? 0u : 1u)) {
+              fprintf(stderr, "NanoVDB CUDA input at offset %llu emitted %u copy warnings\n",
+                  static_cast<unsigned long long>(offset), warnings);
+              return false;
+            }
+            if (std::abs(deviceMean - expected) >= .018
+                || !publishedGuide(s, vol, gpuField)
+                || (gpuField.data.nvdbRegular.gridData == allocation + offset)
+                    != aligned
+                || !checkGuide(s, *handle.grid<float>(), cell, nearest, shear))
+              return false;
+          }
+        }
         if (!shear && cell && nearest && std::string(renderer) == "quality") {
           // Here one float ULP of absolute depth exceeds a macrocell. A
           // float DDA cannot advance its boundary times reliably, even though
@@ -507,7 +571,7 @@ bool longSheet(anari::Device d, const char *renderer, bool iso)
 
 int main()
 {
-  auto d = makeVisRTXDevice(visrtx::fogtest::exitOnErrorStatus);
+  auto d = makeVisRTXDevice(status);
   const visrtx::fogtest::ObjectOwner owner(d, d);
   bool ok = run(d, "quality");
   ok &= run(d, "interactive");

@@ -79,7 +79,7 @@ const void *Array1D::begin(AddressSpace as) const
 {
   auto *p = (unsigned char *)data(as);
   auto s = anari::sizeOf(elementType());
-  return p + (s * m_begin);
+  return p ? p + (s * m_begin) : nullptr;
 }
 
 const void *Array1D::end(AddressSpace as) const
