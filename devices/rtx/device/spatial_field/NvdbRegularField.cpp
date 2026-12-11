@@ -43,6 +43,7 @@
 // glm
 #include <glm/ext/vector_float3.hpp>
 #include <glm/gtx/component_wise.hpp>
+#include <cstring>
 
 namespace visrtx {
 
@@ -90,36 +91,51 @@ void NvdbRegularField::finalize()
     return;
   }
 
-  const void *dataPtr = m_data->data(AddressSpace::HOST);
-  const auto *gridData = static_cast<const nanovdb::GridData *>(dataPtr);
-
-  if (!gridData || m_data->size() < sizeof(nanovdb::GridMetaData)
-      || !gridData->isValid() || gridData->mGridSize > m_data->size()
-      || gridData->mGridSize < sizeof(nanovdb::GridMetaData)) {
+  const auto *bytes = static_cast<const std::byte *>(m_data->begin());
+  const bool host = bytes != nullptr;
+  if (!host)
+    bytes = static_cast<const std::byte *>(m_data->begin(AddressSpace::GPU));
+  auto readMetadata = [&](void *dst, size_t offset, size_t size) {
+    if (host) {
+      std::memcpy(dst, bytes + offset, size);
+      return true;
+    }
+    return cudaMemcpy(dst, bytes + offset, size, cudaMemcpyDeviceToHost)
+        == cudaSuccess;
+  };
+  struct Header
+  {
+    nanovdb::GridData grid;
+    nanovdb::TreeData tree;
+  } header;
+  static_assert(offsetof(Header, tree) == sizeof(nanovdb::GridData));
+  const auto &grid = header.grid;
+  if (!bytes || m_data->size() < sizeof(nanovdb::GridMetaData)
+      || !readMetadata(&header, 0, sizeof(header)) || !grid.isValid()
+      || grid.mGridSize > m_data->size()
+      || grid.mGridSize < sizeof(nanovdb::GridMetaData)) {
     reportMessage(
         ANARI_SEVERITY_WARNING, "invalid NanoVDB grid data in spatial field");
     return;
   }
 
-  if (gridData->mGridCount != 1) {
+  if (grid.mGridCount != 1) {
     reportMessage(ANARI_SEVERITY_WARNING,
         "VisRTX NanoVDB support's a single grid per file");
     return;
   }
 
-  // GridMetaData reads the root bbox even when the root is not adjacent to
-  // the tree. Bound that offset against the actual uploaded grid first.
-  const auto *tree =
-      static_cast<const nanovdb::TreeData *>(gridData->treePtr());
-  const auto root = tree->mNodeOffset[3];
-  if (root < sizeof(nanovdb::TreeData) || root % NANOVDB_DATA_ALIGNMENT != 0
-      || root > gridData->mGridSize - sizeof(nanovdb::GridData)
-              - sizeof(nanovdb::CoordBBox) - sizeof(uint32_t)) {
+  // The root offset is relative to the tree and need not follow it directly.
+  const auto root = header.tree.mNodeOffset[3];
+  nanovdb::CoordBBox bbox;
+  if (root < int64_t(sizeof(nanovdb::TreeData))
+      || root % NANOVDB_DATA_ALIGNMENT != 0
+      || uint64_t(root) > grid.mGridSize - sizeof(nanovdb::GridData)
+              - sizeof(bbox) - sizeof(uint32_t)
+      || !readMetadata(&bbox, sizeof(nanovdb::GridData) + root, sizeof(bbox))) {
     reportMessage(ANARI_SEVERITY_WARNING, "invalid NanoVDB root offset");
     return;
   }
-  m_gridMetadata = nanovdb::GridMetaData(gridData);
-  const auto &bbox = m_gridMetadata->indexBBox();
   for (int i = 0; i < 3; ++i) {
     // The sampler clamps to float endpoints before converting to integer
     // voxel coordinates. Reject endpoints which round outside the baked box.
@@ -133,11 +149,34 @@ void NvdbRegularField::finalize()
       return;
     }
   }
-  m_deviceBuffer.upload(
-      static_cast<const std::byte *>(dataPtr), m_data->size());
+  const bool misaligned = !nanovdb::isAligned(bytes);
+  if (host || misaligned
+      || getPointerAddressSpace(bytes) == AddressSpace::FOREIGN) {
+    if (m_deviceBuffer.tryReserve(grid.mGridSize) != cudaSuccess
+        || cudaMemcpy(m_deviceBuffer.ptr(), bytes, grid.mGridSize,
+               host ? cudaMemcpyHostToDevice : cudaMemcpyDeviceToDevice)
+            != cudaSuccess) {
+      reportMessage(ANARI_SEVERITY_WARNING, "could not copy NanoVDB grid");
+      return;
+    }
+    m_gridData = m_deviceBuffer.ptr();
+    if (!host)
+      reportMessage(ANARI_SEVERITY_PERFORMANCE_WARNING,
+          "created an additional %zu-byte GPU copy of the NanoVDB grid because "
+          "%s. For zero-copy input, align the start of the array subrange to "
+          "%d bytes on the rendering GPU.",
+          size_t(grid.mGridSize),
+          misaligned ? "the CUDA input is misaligned"
+                     : "the CUDA input is on another GPU",
+          NANOVDB_DATA_ALIGNMENT);
+  } else {
+    m_deviceBuffer.reset();
+    m_gridData = bytes;
+  }
+  m_gridType = grid.mGridType;
 
-  auto boundsMin = m_gridMetadata->worldBBox().min();
-  auto boundsMax = m_gridMetadata->worldBBox().max();
+  auto boundsMin = grid.mWorldBBox.min();
+  auto boundsMax = grid.mWorldBBox.max();
   m_bounds = box3(glm::vec3(boundsMin[0], boundsMin[1], boundsMin[2]),
       glm::vec3(boundsMax[0], boundsMax[1], boundsMax[2]));
   // NanoVDB can store map(1,1,1)-map(0,0,0) as voxelSize: components
@@ -146,10 +185,10 @@ void NvdbRegularField::finalize()
   for (int i = 0; i < 3; ++i) {
     nanovdb::Vec3d axis(0.);
     axis[i] = 1.;
-    m_voxelSize[i] = float(m_gridMetadata->map().applyJacobian(axis).length());
+    m_voxelSize[i] = float(grid.mMap.applyJacobian(axis).length());
   }
 
-  buildGrid();
+  buildGrid({grid.mMap, bbox});
   if (isValid())
     upload();
   else
@@ -177,7 +216,7 @@ SpatialFieldGPUData NvdbRegularField::gpuData() const
   SpatialFieldGPUData sf;
 
   // Map grid type to callable index
-  auto gridType = m_gridMetadata->gridType();
+  auto gridType = m_gridType;
   switch (gridType) {
   case nanovdb::GridType::Fp4:
     sf.samplerCallableIndex =
@@ -204,7 +243,7 @@ SpatialFieldGPUData NvdbRegularField::gpuData() const
     break;
   }
 
-  sf.data.nvdbRegular.gridData = m_deviceBuffer.ptr();
+  sf.data.nvdbRegular.gridData = m_gridData;
   sf.data.nvdbRegular.gridType = gridType;
   sf.data.nvdbRegular.cellCentered = m_cellCentered;
   sf.data.nvdbRegular.filter = (m_filter == "nearest")
@@ -228,12 +267,13 @@ SpatialFieldGPUData NvdbRegularField::gpuData() const
 
 void NvdbRegularField::cleanup()
 {
+  m_gridData = nullptr;
   m_uniformGrid.cleanup();
 }
 
-void NvdbRegularField::buildGrid()
+void NvdbRegularField::buildGrid(const NvdbDomain &domain)
 {
-  auto gridSize = m_gridMetadata->indexBBox().dim();
+  auto gridSize = domain.indexBounds.dim();
   // Bound the product before UniformGrid multiplies dimensions for the
   // allocation and the one-dimensional CUDA launch (1024 ranges/block,
   // including the whole-field union).
@@ -245,7 +285,7 @@ void NvdbRegularField::buildGrid()
     cells *= n;
   }
   m_uniformGrid.init(ivec3(gridSize[0], gridSize[1], gridSize[2]), m_bounds);
-  if (!m_uniformGrid.computeValueRanges(gpuData(), &*m_gridMetadata))
+  if (!m_uniformGrid.computeValueRanges(gpuData(), &domain))
     m_uniformGrid.cleanup();
 }
 

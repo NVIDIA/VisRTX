@@ -57,7 +57,7 @@ struct NvdbRegularField : public SpatialField
   SpatialFieldGPUData gpuData() const override;
   void cleanup();
 
-  void buildGrid();
+  void buildGrid(const NvdbDomain &domain);
 
   box3 m_bounds;
   vec3 m_voxelSize;
@@ -66,7 +66,8 @@ struct NvdbRegularField : public SpatialField
   box3 m_roi{box3(vec3(std::numeric_limits<float>::lowest()),
                   vec3(std::numeric_limits<float>::max()))};
   helium::ChangeObserverPtr<Array1D> m_data;
-  std::optional<nanovdb::GridMetaData> m_gridMetadata;
+  nanovdb::GridType m_gridType{nanovdb::GridType::Unknown};
+  const void *m_gridData{nullptr};
   DeviceBuffer m_deviceBuffer;
 };
 
