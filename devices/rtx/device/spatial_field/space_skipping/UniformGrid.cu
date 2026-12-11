@@ -31,14 +31,36 @@
 
 #include <cuda_runtime_api.h>
 #include <thrust/execution_policy.h>
+#include <thrust/reduce.h>
 #include <thrust/transform_reduce.h>
 #include <limits>
+
+// Thrust can bring in the Windows OPAQUE macro, which clashes with AlphaMode.
+#ifdef OPAQUE
+#undef OPAQUE
+#endif
+
 #include "UniformGrid.h"
 #include "UniformGridAccessors.h"
 #include "gpu/gpu_math.h"
 #include "gpu/gpu_objects.h"
 
 namespace visrtx {
+
+namespace {
+
+// CUB in CUDA 12.4 queries the reduction operator's return type on the host.
+struct UnionValueRanges
+{
+  VISRTX_HOST_DEVICE box1 operator()(box1 a, box1 b) const;
+};
+
+VISRTX_HOST_DEVICE box1 UnionValueRanges::operator()(box1 a, box1 b) const
+{
+  return box1{fminf(a.lower, b.lower), fmaxf(a.upper, b.upper)};
+}
+
+} // namespace
 
 // Defined in UniformGridCustom.cu (a separate TU so it can include the custom
 // sampler dispatch header). Default stream; the cudaFree below synchronizes.
@@ -338,9 +360,7 @@ bool UniformGrid::computeValueRanges(
           m_valueRanges,
           m_valueRanges + numMCs,
           box1{},
-          [] __device__(box1 a, box1 b) -> box1 {
-            return box1{fminf(a.lower, b.lower), fmaxf(a.upper, b.upper)};
-          });
+          UnionValueRanges{});
       if (cudaMemcpy(m_valueRanges + (local ? numMCs : 0),
               &whole,
               sizeof(whole),
@@ -372,7 +392,8 @@ bool UniformGrid::densityBounds(float &maximum, bool &local)
           m_valueRanges + numCells(),
           [] __device__(const box1 &b) -> float {
             // Empty cells have upper=-inf. Reject NaN or unbounded maxima.
-            return isnan(b.upper) ? INFINITY : fmaxf(0.f, b.upper);
+            return isnan(b.upper) ? std::numeric_limits<float>::infinity()
+                                  : fmaxf(0.f, b.upper);
           },
           0.f,
           thrust::maximum<float>());
