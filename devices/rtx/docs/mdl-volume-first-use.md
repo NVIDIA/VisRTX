@@ -76,7 +76,7 @@ gpu-broker run -- env VISRTX_MDL_COMPILE_THREADS=8 gdb -nx -batch \
 ```
 
 Count entries between `begin` markers; repeat for `same` and at one worker.
-On the serial volume path, only one
+These fixtures need no directional retry. On the serial volume path, only one
 thread enters this synchronous, non-recursive function during `cold_volumes`:
 peak volume target concurrency is one. A count of distinct caller threads is
 **not** a measure of peak concurrency on a parallel path. In particular, don't

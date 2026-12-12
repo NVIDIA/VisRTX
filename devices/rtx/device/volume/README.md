@@ -224,8 +224,23 @@ not just their algebraic sum. The bundled transfer-function example caps the
 very top of its density ramp four FP32 epsilons below one so that setting the
 majorant equal to `extinction_scale` works even at saturation.
 
-MDL volumes use isotropic scattering. The authored absorption and scattering
-coefficients are evaluated; the VDF, including directional bias, is ignored.
+Quality and interactive/default treat the default `vdf()` and unrecognized
+scattering graphs (including VDF mixes) as isotropic. This fallback preserves
+both the authored coefficients and emission. For `df::anisotropic_vdf`, they evaluate
+`directional_bias` at the quality collision or the interactive connection point,
+using the same MDL state and field value as the coefficients. If the bias alone
+requires unavailable volume state (e.g. surface texture coordinates), evaluation
+also falls back to isotropic; this never relaxes validation of the coefficients
+or emission. MDL 1.11.1 §21.3 specifies −1 for backward scattering, 0 for
+isotropic, and +1 for forward scattering, but does not prescribe an angular PDF.
+VisRTX approximates this with the normalized Henyey–Greenstein phase function,
+using bias as the mean scattering cosine `g`. To avoid singular delta lobes,
+valid bias is limited to `[-0.98, 0.98]`; an out-of-range or nonfinite input
+selects isotropic scattering at that point. Forward follows photon propagation:
+for directions pointing from the vertex to the camera and to the light, the
+phase cosine is `dot(toCamera, -toLight)`. Quality samples the same phase
+reciprocally around the camera path’s incident ray for continuation.
+
 The SDK color slot `volume.emission_intensity` (`SLOT_VOLUME_EMISSION_INTENSITY`,
 authored as `material_volume(emission_intensity: ...)`) is interpreted by
 VisRTX as a finite nonnegative RGB source `j`: radiance added **per unit world
@@ -247,7 +262,7 @@ A Material may provide both roles without coupling their strides or resource tab
 Three material-specific SBT roles each own the complete segment loop:
 
 - `SampleDistance`: quality free-flight sampling, returning RGB albedo and scalar
-  extinction at an accepted collision, plus separate segment radiance. On a
+  extinction and phase bias at an accepted collision, plus separate segment radiance. On a
   clipped segment let `D` be the world distance from entry to the first real
   collision or exit. One uniform point along that flight contributes `D*j`;
   survival already accounts for transmittance. The renderer adds this term
@@ -275,6 +290,14 @@ evaluate extinction only. Scattering albedo contributes to the albedo AOV, not
 to emitted radiance. Renderer primary/shadow sampling rates and the transformed
 ray length determine the lattice spacing. A field gradient, when available,
 supplies first-hit normals.
+
+The MDL-enabled `TestPhysicalVolumeEquivalence` regression compares native
+and MDL transport on the same generated sparse density grid. Its optional
+`--disney-cloud PATH` run uses the quarter-resolution Disney cloud, the same
+orthographic view and directional light for both volumes, scale 4, white
+albedo, and `g=0.877`. Reading the compressed asset requires zlib at build
+time. Compare transmission separately from radiance: individual Quality
+paths need not agree, even for identical coefficients.
 
 ## State, resources and safeguards
 

@@ -33,6 +33,7 @@
 
 #include "MDLShader_ptx.h"
 #include "MDLTexture_ptx.h"
+#include "MDLVolumeDirectional_ptx.h"
 #include "MDLVolume_ptx.h"
 
 #include <array>
@@ -44,6 +45,8 @@ ptx_blob MDLShaderEvalSurfaceMaterial{
     std::size(MDLShader_ptx),
 };
 
+ptx_blob MDLVolumeDirectional{
+    std::data(MDLVolumeDirectional_ptx), std::size(MDLVolumeDirectional_ptx)};
 ptx_blob MDLVolume{std::data(MDLVolume_ptx), std::size(MDLVolume_ptx)};
 
 ptx_blob MDLTexture{

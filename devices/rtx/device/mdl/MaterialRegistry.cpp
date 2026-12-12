@@ -361,6 +361,36 @@ class VolumeResourceMap final : public mi::base::Interface_implement<
   std::unordered_map<mi::Uint32, mi::Uint32> remapped;
 };
 
+namespace {
+using namespace mi::neuraylib;
+using mi::base::make_handle;
+using Expression = mi::base::Handle<const IExpression>;
+Expression resolved(const ICompiled_material *m, Expression e)
+{
+  while (e && e->get_kind() == IExpression::EK_TEMPORARY) {
+    auto tmp = make_handle(e->get_interface<IExpression_temporary>());
+    e = make_handle(m->get_temporary(tmp->get_index()));
+  }
+  return e;
+}
+IFunction_definition::Semantics callSemantic(
+    ITransaction *tx, const Expression &e)
+{
+  if (!e || e->get_kind() != IExpression::EK_DIRECT_CALL)
+    return IFunction_definition::DS_UNKNOWN;
+  auto call = make_handle(e->get_interface<IExpression_direct_call>());
+  auto def =
+      make_handle(tx->access<IFunction_definition>(call->get_definition()));
+  return def ? def->get_semantic() : IFunction_definition::DS_UNKNOWN;
+}
+IFunction_definition::Semantics rootSemantic(
+    const ICompiled_material *m, ITransaction *tx, const char *path)
+{
+  return callSemantic(
+      tx, resolved(m, make_handle(m->lookup_sub_expression(path))));
+}
+} // namespace
+
 MaterialRegistry::VolumeProduct MaterialRegistry::compileVolume(
     const AcquiredMaterial &source,
     const VolumeTemplate *cached,
@@ -414,29 +444,17 @@ MaterialRegistry::VolumeProduct MaterialRegistry::compileVolume(
   // A separate Target Code owns the volume init, Argument Block and indices.
   // Unsupported volume dependencies must not reject surface-only materials.
   std::string volumeError;
-  // Phase functions are ignored: the renderer uses isotropic scattering.
-  // Diagnose invalid constants even before a radiance ray visits the volume.
-  // Parameters and varying expressions still use the compiled scalar/color
-  // evaluators, so subsequent edits cannot bypass validation.
-  auto constantValue = [&](const char *path) {
-    auto expression =
-        make_handle(compiledMaterial->lookup_sub_expression(path));
-    while (expression
-        && expression->get_kind() == mi::neuraylib::IExpression::EK_TEMPORARY) {
-      auto temporary = make_handle(
-          expression->get_interface<mi::neuraylib::IExpression_temporary>());
-      expression =
-          make_handle(compiledMaterial->get_temporary(temporary->get_index()));
-    }
+  {
+    // Diagnose invalid constants before the first ray; parameter/varying
+    // values still go through validation at the MDL sample.
+    auto expression = resolved(compiledMaterial.get(),
+        make_handle(compiledMaterial->lookup_sub_expression("volume.emission_intensity")));
     auto constant = expression
         ? make_handle(
               expression->get_interface<mi::neuraylib::IExpression_constant>())
         : mi::base::Handle<const mi::neuraylib::IExpression_constant>();
-    return constant ? make_handle(constant->get_value())
-                    : mi::base::Handle<const mi::neuraylib::IValue>();
-  };
-  {
-    auto value = constantValue("volume.emission_intensity");
+    auto value = constant ? make_handle(constant->get_value())
+                          : mi::base::Handle<const mi::neuraylib::IValue>();
     auto color = value
         ? make_handle(value->get_interface<mi::neuraylib::IValue_color>())
         : mi::base::Handle<const mi::neuraylib::IValue_color>();
@@ -471,17 +489,44 @@ MaterialRegistry::VolumeProduct MaterialRegistry::compileVolume(
   std::vector<char> volumePtx;
   std::optional<libmdl::ArgumentBlockDescriptor> volumeArguments;
   {
-    auto volumeCode = make_handle(m_core->getVolumePtxTargetCode(
-        compiledMaterial.get(), transaction.get()));
+    // Only an elemental VDF owns the bias; never lift a child out of a mix.
+    auto phase =
+        rootSemantic(
+            compiledMaterial.get(), transaction.get(), "volume.scattering")
+            == mi::neuraylib::IFunction_definition::
+                DS_INTRINSIC_DF_ANISOTROPIC_VDF
+        ? libmdl::VolumePhase::DirectionalBias
+        : libmdl::VolumePhase::Isotropic;
+    using TC = mi::neuraylib::ITarget_code;
+    constexpr mi::Uint32 supported = TC::SU_POSITION | TC::SU_NORMAL
+        | TC::SU_GEOMETRY_NORMAL | TC::SU_ANIMATION_TIME | TC::SU_TRANSFORMS
+        | TC::SU_OBJECT_ID;
+    // Core updates phase if the SDK cannot generate the optional target.
+    // Even a retried target must pass the same layout and state checks below.
+    auto compile = [&] {
+      return make_handle(m_core->getVolumePtxTargetCode(
+          compiledMaterial.get(), transaction.get(), phase));
+    };
+    auto volumeCode = compile();
+    // A recognized VDF can still use surface-only state for its bias. Drop
+    // just that expression and its init/resources; the base bundle below
+    // must independently pass the usual coefficient and source validation.
+    constexpr mi::Size biasIndex =
+        4; // optional last expression after init + 3 colors
+    if (phase == libmdl::VolumePhase::DirectionalBias && volumeCode
+        && volumeCode->get_callable_function_count() == biasIndex + 1
+        && (volumeCode->get_callable_function_render_state_usage(biasIndex)
+            & ~supported)) {
+      phase = libmdl::VolumePhase::Isotropic;
+      volumeCode = compile();
+    }
     if (!volumeCode) {
       volumeError = "failed compiling volume-only coefficient bundle";
     } else {
-      using TC = mi::neuraylib::ITarget_code;
-      constexpr mi::Uint32 supported = TC::SU_POSITION | TC::SU_NORMAL
-          | TC::SU_GEOMETRY_NORMAL | TC::SU_ANIMATION_TIME | TC::SU_TRANSFORMS
-          | TC::SU_OBJECT_ID;
       // Check indices before masks: an invalid index otherwise looks unused.
-      if (volumeCode->get_callable_function_count() != 4)
+      const bool directional = phase == libmdl::VolumePhase::DirectionalBias;
+      if (volumeCode->get_callable_function_count()
+          != biasIndex + (directional ? 1 : 0))
         volumeError = "invalid volume callable indices";
       for (mi::Size i = 0; i < volumeCode->get_callable_function_count(); ++i)
         if (volumeCode->get_callable_function_render_state_usage(i)
@@ -496,12 +541,14 @@ MaterialRegistry::VolumeProduct MaterialRegistry::compileVolume(
                 module.get(),
                 fullMaterialName,
                 volumeCode.get()));
+        const auto &shader =
+            directional ? ptx::MDLVolumeDirectional : ptx::MDLVolume;
         volumePtx = libmdl::stitchPTXs(std::vector{
             nonstd::span{reinterpret_cast<const char *>(ptx::MDLTexture.ptr),
                 ptx::MDLTexture.size},
             nonstd::span{volumeCode->get_code(), volumeCode->get_code_size()},
-            nonstd::span{reinterpret_cast<const char *>(ptx::MDLVolume.ptr),
-                ptx::MDLVolume.size}});
+            nonstd::span{
+                reinterpret_cast<const char *>(shader.ptr), shader.size}});
       }
     }
   }

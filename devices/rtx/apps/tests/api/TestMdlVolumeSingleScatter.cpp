@@ -60,9 +60,9 @@ void slab(Scene &s)
   anari::commitParameters(s.d, s.camera);
   anari::setParameter(s.d, s.material, "source", R"mdl(mdl 1.10;
 import ::df::*;
-export material main(uniform color j=color(0)) = material(volume:material_volume(
+export material main(uniform float bias=.5, uniform color j=color(0)) = material(volume:material_volume(
   absorption_coefficient:color(0,1,0), scattering_coefficient:color(1,0,1),
-  emission_intensity:j));)mdl");
+  scattering:df::anisotropic_vdf(bias), emission_intensity:j));)mdl");
   anari::commitParameters(s.d, s.material);
   anari::unsetParameter(s.d, s.world, "light");
   anari::commitParameters(s.d, s.world);
@@ -94,8 +94,8 @@ export material main(uniform color j=color(0)) = material(volume:material_volume
   anari::setParameter(s.d, l, "direction", V3{0, 0, -1});
   lights(s, l);
   const double forward = integrate(
-      [](double x) { return std::exp(-x) * std::exp(-(1. - x)); });
-  near("backlit isotropic slab", s.renderImage()[0], forward, .015);
+      [](double x) { return std::exp(-x) * 6. * std::exp(-(1. - x)); });
+  near("backlit HG slab", s.renderImage()[0], forward, .015);
   // Keep this M4 reference free of secondary illumination from j: only
   // green emits, and its extinction is entirely absorption. Red still
   // scatters the directional light with the original unit coefficient.
@@ -132,12 +132,14 @@ export material main(uniform color j=color(0)) = material(volume:material_volume
   anari::setParameter(s.d, l, "direction", V3{0, 0, 1});
   lights(s, l);
   const double back = integrate(
-      [](double x) { return std::exp(-x) * std::exp(-x); });
-  near("frontlit isotropic slab", s.renderImage()[0], back, .004);
+      [](double x) { return std::exp(-x) * (2. / 9.) * std::exp(-x); });
+  near("frontlit HG slab", s.renderImage()[0], back, .004);
   anari::release(s.d, l);
 
   // Point inside the slab, displaced from the pencil beam: full inverse
   // square falloff, but no singularity. Only medium before the point counts.
+  anari::setParameter(s.d, s.material, "bias", 0.f);
+  anari::commitParameters(s.d, s.material);
   l = anari::newObject<anari::Light>(s.d, "point");
   anari::setParameter(s.d, l, "position", V3{.5f, 0, 2.5f});
   anari::setParameter(s.d, l, "intensity", float(4 * pi));

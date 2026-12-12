@@ -93,13 +93,19 @@ struct VolumeSegmentSample
 VISRTX_DEVICE float sampleDistanceVolume(ScreenSample &ss,
     const VolumeHit &hit,
     VolumeSegmentSample &segment,
+    float &anisotropy,
     vec3 *normal = nullptr)
 {
   const auto callable =
       volumeCallableIndex(ss, hit, VolumeShaderEntryPoints::SampleDistance);
-  if (hit.volume->type == VolumeType::MDL)
-    return optixDirectCall<float>(callable, &ss, &hit, &segment.albedo,
-        &segment.didScatter, normal, &segment.emission);
+  if (hit.volume->type == VolumeType::MDL) {
+    MdlVolumeSegmentSample mdl;
+    const float depth = optixDirectCall<float>(
+        callable, &ss, &hit, &segment.albedo, &segment.didScatter, normal, &mdl);
+    segment.emission = mdl.emission;
+    anisotropy = mdl.directionalBias;
+    return depth;
+  }
   return optixDirectCall<float>(
       callable, &ss, &hit, &segment.albedo, &segment.didScatter, normal);
 }
@@ -245,7 +251,7 @@ VISRTX_DEVICE VolumeDistanceSample sampleDistanceAllVolumes(
     hit.localRay.t.upper = glm::min(ray.t.upper, hit.localRay.t.upper);
     VolumeSegmentSample segment;
     const float depth = sampleDistanceVolume(
-        ss, hit, segment, needNormal ? &sample.normal : nullptr);
+        ss, hit, segment, sample.anisotropy, needNormal ? &sample.normal : nullptr);
     sample.emission += segment.emission;
     if (segment.didScatter) {
       sample.albedo = segment.albedo;

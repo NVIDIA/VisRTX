@@ -105,7 +105,21 @@ export material main() = let {
       anari::wait(s.d, s.frame);
       require(s.errors > 0, "unsupported volume state must reject");
     }
+    // Dropping a surface-dependent bias must not make a surface-dependent
+    // coefficient legal. The retried bundle goes through ordinary validation.
+    anari::setParameter(s.d, s.material, "source", R"mdl(mdl 1.10;
+import ::df::*; import ::state::*;
+export material main() = material(volume: material_volume(
+  scattering: df::anisotropic_vdf(state::texture_coordinate(0).x),
+  absorption_coefficient: color(state::texture_coordinate(0).y)));)mdl");
+    anari::commitParameters(s.d, s.material);
     bool valid = true;
+    s.errors = 0;
+    require(anari::getProperty(s.d, s.mdl, "valid", valid, ANARI_WAIT) && !valid
+            && s.errors > 0
+            && s.message.find("unsupported MDL volume state")
+                != std::string::npos,
+        "isotropic fallback must diagnose an invalid coefficient");
     // A capacity check on an unchanged source must not clear a real
     // compilation/validation error just because the binding fits.
     anari::commitParameters(s.d, s.material);

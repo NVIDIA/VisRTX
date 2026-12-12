@@ -757,8 +757,17 @@ const mi::neuraylib::ITarget_code *Core::getSurfacePtxTargetCode(
 
 const mi::neuraylib::ITarget_code *Core::getVolumePtxTargetCode(
     const mi::neuraylib::ICompiled_material *compiledMaterial,
-    mi::neuraylib::ITransaction *transaction)
+    mi::neuraylib::ITransaction *transaction,
+    VolumePhase &phase)
 {
+  if (phase == VolumePhase::DirectionalBias) {
+    if (auto code = compileTarget(
+            compiledMaterial, transaction, TargetRole::VolumeDirectionalBias))
+      return code;
+    logMessage(mi::base::MESSAGE_SEVERITY_WARNING,
+        "Directional MDL volume target failed; retrying without bias");
+    phase = VolumePhase::Isotropic;
+  }
   return compileTarget(compiledMaterial, transaction, TargetRole::Volume);
 }
 
@@ -828,6 +837,7 @@ const mi::neuraylib::ITarget_code *Core::compileTarget(
       {"volume.absorption_coefficient", "mdlVolumeAbsorption"},
       {"volume.scattering_coefficient", "mdlVolumeScattering"},
       {"volume.emission_intensity", "mdlVolumeEmission"},
+      {"volume.scattering.directional_bias", "mdlVolumeDirectionalBias"},
   };
   if (volume)
     executionContext->set_option("include_geometry_normal", false);
@@ -839,20 +849,39 @@ const mi::neuraylib::ITarget_code *Core::compileTarget(
   // Add main material functions. `surface.scattering` also emits the BSDF
   // auxiliary function (mdlBsdf_auxiliary: albedo + normal) because
   // enable_auxiliary is on.
-  linkUnit->add_material(compiledMaterial,
+  // The default VDF and compound graphs have no elemental bias expression.
+  const auto volumeCount = std::size(volumeFunctions)
+      - (role == TargetRole::VolumeDirectionalBias ? 0 : 1);
+  // A directional bundle is speculative. Report its SDK diagnostic as a
+  // warning; the independent mandatory bundle reports errors normally.
+  auto checkContext = [&] {
+    if (role == TargetRole::VolumeDirectionalBias
+        && executionContext->get_error_messages_count() != 0) {
+      for (mi::Size i = 0; i < executionContext->get_error_messages_count();
+          ++i) {
+        auto msg = make_handle(executionContext->get_error_message(i));
+        logMessage(mi::base::MESSAGE_SEVERITY_WARNING,
+            "Optional directional MDL volume target: {}",
+            msg->get_string());
+      }
+      return false;
+    }
+    return logExecutionContextMessages(executionContext.get());
+  };
+  const auto result = linkUnit->add_material(compiledMaterial,
       volume ? std::data(volumeFunctions) : std::data(materialFunctions),
-      volume ? std::size(volumeFunctions) : std::size(materialFunctions),
+      volume ? volumeCount : std::size(materialFunctions),
       executionContext.get());
 
-  if (!logExecutionContextMessages(executionContext.get()))
+  if (!checkContext() || result != 0)
     return {};
 
-  auto targetCode =
-      ptxBackend->translate_link_unit(linkUnit.get(), executionContext.get());
-  if (!logExecutionContextMessages(executionContext.get()))
+  auto targetCode = make_handle(
+      ptxBackend->translate_link_unit(linkUnit.get(), executionContext.get()));
+  if (!checkContext())
     return {};
 
-  return targetCode;
+  return targetCode.extract();
 }
 
 bool Core::logExecutionContextMessages(
