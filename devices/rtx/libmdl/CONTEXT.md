@@ -63,8 +63,12 @@ material name to a compiled-material Uuid (a cheap hit that skips compilation
 entirely). The Uuid cache maps that Uuid to a registry slot: two *different*
 requests whose compiled materials hash to the same Uuid share one slot. Two
 concurrent requests for the same uncached material both compile (redundant
-work), then collapse to one slot when `insertCompiled` dedups by Uuid — the
-result is correct, the refcount accounts for every waiter.
+work), then acquire the same name entry when the results are inserted. Each
+acquisition holds one reference to the name, and each live name holds one
+reference to the class slot. Releasing the last user of a name drops its
+argument and resource bindings immediately; the sparse callable slot and
+shared PTX survive until the last name releases them. This is independent
+of the SDK database's module cache.
 
 **Coordinator**:
 The single dedicated thread that owns the MaterialRegistry, and the request

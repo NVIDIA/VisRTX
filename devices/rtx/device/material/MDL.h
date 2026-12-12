@@ -58,6 +58,10 @@ struct MDL : public Material
   void commitParameters() override;
   void finalize() override;
 
+  void prepareVolume();
+  const char *volumeError() const;
+  uint32_t volumeFieldId(std::string_view name) const;
+
   // A raw `mdl` material publishes an emission descriptor folded from its IR
   // against its live arguments (ADR 0007). The renderer policy registers the
   // surface slot as a Geometry Light iff it is non-null and faithfully
@@ -73,7 +77,7 @@ struct MDL : public Material
   // Update actual implementation index to use for the material.
   void syncImplementationIndex();
   // Handle argument block update
-  void syncParameters();
+  void syncParameters(bool volume = false);
 
   // Kick off the compile for this material during commitParameters so a whole
   // flush of materials compiles in parallel; syncSource() collects the future
@@ -116,6 +120,10 @@ struct MDL : public Material
   DeviceBuffer m_sceneDataBuffer;
   void syncSceneData();
   DeviceBuffer m_argBlockBuffer;
+  DeviceBuffer m_volumeArgBlockBuffer;
+  std::optional<libmdl::ArgumentBlockInstance> m_volumeArgumentBlockInstance;
+  std::string m_volumeError;
+  libmdl::SceneDataDescriptor m_volumeSceneData;
 
   std::string m_source;
   std::string m_sourceType;
@@ -125,16 +133,26 @@ struct MDL : public Material
     Sampler *sampler = nullptr;
     std::string name;
     bool isFromRegistry = false;
-    bool operator==(const SamplerDesc &other) const
+    bool fixedIndex =
+        false; // target/default ID, including an unresolved texture
+    bool free() const
     {
-      return sampler == other.sampler && name == other.name
-          && isFromRegistry == other.isFromRegistry;
+      return !fixedIndex && !sampler;
     }
   };
-  std::vector<SamplerDesc> m_samplers;
-
+  void acquireDefaults(
+      const libmdl::ArgumentBlockDescriptor &, std::vector<SamplerDesc> &);
+  void syncVolumeParameters();
   // Successful registry key, including a fallback, until release.
   std::string m_acquiredSourceKey;
+  bool m_volumePending{false};
+  std::vector<SamplerDesc> m_samplers;
+  std::vector<SamplerDesc> m_volumeSamplers;
+  std::vector<size_t> m_volumeTextureOffsets;
+  std::vector<uint32_t> m_volumeBodyTextureIds;
+  // One-based indices into m_volumeSamplers for the current GPU binding.
+  std::vector<uint32_t> m_volumeTextureSlots;
+
   libmdl::Uuid m_uuid{};
   mdl::MaterialRegistry::ImplementationIndex m_implementationIndex{};
   std::optional<libmdl::ArgumentBlockInstance> m_argumentBlockInstance;

@@ -45,10 +45,13 @@
 #include <mi/base/ilogger.h>
 #include <mi/base/types.h>
 #include <mi/neuraylib/icompiled_material.h>
+#include <mi/neuraylib/iexpression.h>
+#include <mi/neuraylib/ifunction_definition.h>
 #include <mi/neuraylib/iimage.h>
 #include <mi/neuraylib/imdl_backend.h>
 #include <mi/neuraylib/imdl_configuration.h>
 #include <mi/neuraylib/itexture.h>
+#include <mi/neuraylib/ivalue.h>
 #include <mi/neuraylib/version.h>
 
 #if MI_NEURAYLIB_API_VERSION >= 60
@@ -64,12 +67,14 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 using namespace std::string_literals;
@@ -124,8 +129,11 @@ MaterialRegistry::PtxSnapshot MaterialRegistry::ptxSnapshot() const
   PtxSnapshot snapshot;
   snapshot.timestamp = m_lastUpdateTS;
   snapshot.blobs.reserve(m_targetCodes.size());
-  for (const auto &target : m_targetCodes)
+  snapshot.volumeBlobs.reserve(m_targetCodes.size());
+  for (const auto &target : m_targetCodes) {
     snapshot.blobs.push_back(target.ptxBlob);
+    snapshot.volumeBlobs.push_back(target.volumePtxBlob);
+  }
   return snapshot;
 }
 
@@ -172,78 +180,16 @@ std::optional<std::string> MaterialRegistry::preloadModule(
   return moduleDbName;
 }
 
-std::optional<MaterialRegistry::CompileProduct>
-MaterialRegistry::compileMaterial(const std::string &moduleDbName,
-    const std::string &materialName,
-    TaskExecutor &coordinator)
+// Resource indices belong to Target Code, not the Compiled Material.
+static std::vector<libmdl::TextureDescriptor> textureDescriptors(
+    libmdl::Core *m_core,
+    TaskExecutor &coordinator,
+    const mi::neuraylib::IModule *module,
+    const std::string &fullMaterialName,
+    const mi::neuraylib::ITarget_code *targetCode)
 {
-  using mi::base::make_handle;
-
-  const auto active =
-      m_activeCompiles.fetch_add(1, std::memory_order_relaxed) + 1;
-  auto finishCompile = nonstd::make_scope_exit(
-      [&] { m_activeCompiles.fetch_sub(1, std::memory_order_relaxed); });
-  auto peak = m_maxConcurrentCompiles.load(std::memory_order_relaxed);
-  while (peak < active
-      && !m_maxConcurrentCompiles.compare_exchange_weak(
-          peak, active, std::memory_order_relaxed)) {
-  }
-
-  auto transaction = make_handle(m_core->createTransaction(m_scope.get()));
-  bool doCommit = false;
-  auto finalizeTransaction = nonstd::make_scope_exit([&] {
-    if (doCommit)
-      transaction->commit();
-    else
-      transaction->abort();
-  });
-
-  // Access only: even an idempotent load can enter the shared entity resolver.
-  // The coordinator already selected and committed the exact module to use.
-  auto module = make_handle(
-      transaction->access<mi::neuraylib::IModule>(moduleDbName.c_str()));
-  if (!module.is_valid_interface()) {
-    m_core->logMessage(mi::base::MESSAGE_SEVERITY_ERROR,
-        "Cannot access preloaded module {}",
-        moduleDbName);
-    return std::nullopt;
-  }
   const std::string moduleName = module->get_mdl_name();
-  const auto fullMaterialName = fmt::format("{}::{}", moduleName, materialName);
-
-  auto functionDef = make_handle(m_core->getFunctionDefinition(
-      module.get(), materialName, transaction.get()));
-  if (!functionDef.is_valid_interface()) {
-    m_core->logMessage(mi::base::MESSAGE_SEVERITY_ERROR,
-        "Cannot find function {} definition in module {}",
-        materialName,
-        moduleName);
-    return std::nullopt;
-  }
-
-  auto compiledMaterial =
-      make_handle(m_core->getCompiledMaterial(functionDef.get()));
-  if (!compiledMaterial.is_valid_interface()) {
-    m_core->logMessage(mi::base::MESSAGE_SEVERITY_ERROR,
-        "Failed compiling material {} for module {}",
-        materialName,
-        moduleName);
-    return std::nullopt;
-  }
-
-  // Get the compiled material hash and its target code. Get the default and
-  // body resources state from that.
-  auto uuid = compiledMaterial->get_hash();
-  auto targetCode = make_handle(
-      m_core->getSurfacePtxTargetCode(compiledMaterial.get(), transaction.get()));
   std::vector<libmdl::TextureDescriptor> textureDescs;
-  if (!targetCode.is_valid_interface()) {
-    m_core->logMessage(mi::base::MESSAGE_SEVERITY_ERROR,
-        "Failed generating PTX target code for material {}",
-        fullMaterialName);
-    return std::nullopt;
-  }
-
   for (auto i = 1ul; i < targetCode->get_texture_count(); ++i) {
     libmdl::TextureDescriptor textureDesc{i - 1, targetCode->get_texture(i)};
 
@@ -353,11 +299,302 @@ MaterialRegistry::compileMaterial(const std::string &moduleDbName,
 
     textureDescs.push_back(textureDesc);
   }
+  return textureDescs;
+}
+
+// Rebind class defaults to the shared volume implementation's resource IDs.
+// Only body resource indices are fixed. A known ID for a captured default
+// in the first source's target is not reserved in this source's binding.
+class VolumeResourceMap final : public mi::base::Interface_implement<
+                                    mi::neuraylib::ITarget_resource_callback>
+{
+ public:
+  VolumeResourceMap(mi::neuraylib::ITransaction *tx,
+      const libmdl::ArgumentBlockDescriptor &surface,
+      libmdl::ArgumentBlockDescriptor &volume,
+      libmdl::SceneDataDescriptor &strings)
+      : tx(tx), surface(surface), volume(volume), strings(strings)
+  {
+    for (const auto &body : volume.m_defaultAndBodyTextureDescriptors)
+      occupied.insert(body.knownIndex + 1);
+  }
+  mi::Uint32 get_resource_index(
+      const mi::neuraylib::IValue_resource *value) override
+  {
+    const auto known = volume.m_targetCode->get_known_resource_index(tx, value);
+    if (value->get_kind() != mi::neuraylib::IValue::VK_TEXTURE
+        || (known && volume.m_targetCode->get_texture_is_body_resource(known)))
+      return known;
+    auto src = surface.m_targetCode->get_known_resource_index(tx, value);
+    if (!src || src > surface.m_defaultAndBodyTextureDescriptors.size())
+      return 0;
+    if (auto it = remapped.find(src); it != remapped.end())
+      return it->second;
+    while (occupied.count(next))
+      ++next;
+    const auto id = next++;
+    remapped.emplace(src, id);
+    auto desc = surface.m_defaultAndBodyTextureDescriptors[src - 1];
+    desc.knownIndex = id - 1;
+    volume.m_defaultAndBodyTextureDescriptors.push_back(std::move(desc));
+    return id;
+  }
+  mi::Uint32 get_string_index(
+      const mi::neuraylib::IValue_string *value) override
+  {
+    const char *str = value->get_value();
+    if (auto id = strings.find(str))
+      return *id;
+    if (strings.m_namesById.empty())
+      strings.m_namesById.emplace_back();
+    strings.m_namesById.emplace_back(str);
+    return strings.m_namesById.size() - 1;
+  }
+
+ private:
+  mi::neuraylib::ITransaction *tx;
+  const libmdl::ArgumentBlockDescriptor &surface;
+  libmdl::ArgumentBlockDescriptor &volume;
+  libmdl::SceneDataDescriptor &strings;
+  std::unordered_set<mi::Uint32> occupied;
+  mi::Uint32 next{1};
+  std::unordered_map<mi::Uint32, mi::Uint32> remapped;
+};
+
+MaterialRegistry::VolumeProduct MaterialRegistry::compileVolume(
+    const AcquiredMaterial &source,
+    const VolumeTemplate *cached,
+    TaskExecutor &coordinator)
+{
+  using mi::base::make_handle;
+  const auto &moduleDbName = source.moduleDbName;
+  const auto &materialName = source.materialName;
+  auto transaction = make_handle(m_core->createTransaction(m_scope.get()));
+  bool doCommit = false;
+  auto finalizeTransaction = nonstd::make_scope_exit([&] {
+    if (doCommit)
+      transaction->commit();
+    else
+      transaction->abort();
+  });
+
+  // Access only: even an idempotent load can enter the shared entity resolver.
+  // The coordinator already selected and committed the exact module to use.
+  auto module = make_handle(
+      transaction->access<mi::neuraylib::IModule>(moduleDbName.c_str()));
+  if (!module.is_valid_interface()) {
+    m_core->logMessage(mi::base::MESSAGE_SEVERITY_ERROR,
+        "Cannot access preloaded module {}",
+        moduleDbName);
+    return {{}, {}, "failed to reopen MDL volume source"};
+  }
+  const std::string moduleName = module->get_mdl_name();
+  const auto fullMaterialName = fmt::format("{}::{}", moduleName, materialName);
+
+  auto functionDef = make_handle(m_core->getFunctionDefinition(
+      module.get(), materialName, transaction.get()));
+  if (!functionDef.is_valid_interface()) {
+    m_core->logMessage(mi::base::MESSAGE_SEVERITY_ERROR,
+        "Cannot find function {} definition in module {}",
+        materialName,
+        moduleName);
+    return {{}, {}, "failed to reopen MDL volume source"};
+  }
+
+  auto compiledMaterial =
+      make_handle(m_core->getCompiledMaterial(functionDef.get()));
+  if (!compiledMaterial.is_valid_interface()) {
+    m_core->logMessage(mi::base::MESSAGE_SEVERITY_ERROR,
+        "Failed compiling material {} for module {}",
+        materialName,
+        moduleName);
+    return {{}, {}, "failed to reopen MDL volume source"};
+  }
+
+  // A separate Target Code owns the volume init, Argument Block and indices.
+  // Unsupported volume dependencies must not reject surface-only materials.
+  std::string volumeError;
+  // Phase functions are ignored: the renderer uses isotropic scattering.
+  // Constants can be diagnosed even when M=0 skips all runtime evaluations.
+  // Parameters and varying expressions still use the compiled scalar/color
+  // evaluators, so subsequent edits cannot bypass validation.
+  auto constantValue = [&](const char *path) {
+    auto expression =
+        make_handle(compiledMaterial->lookup_sub_expression(path));
+    while (expression
+        && expression->get_kind() == mi::neuraylib::IExpression::EK_TEMPORARY) {
+      auto temporary = make_handle(
+          expression->get_interface<mi::neuraylib::IExpression_temporary>());
+      expression =
+          make_handle(compiledMaterial->get_temporary(temporary->get_index()));
+    }
+    auto constant = expression
+        ? make_handle(
+              expression->get_interface<mi::neuraylib::IExpression_constant>())
+        : mi::base::Handle<const mi::neuraylib::IExpression_constant>();
+    return constant ? make_handle(constant->get_value())
+                    : mi::base::Handle<const mi::neuraylib::IValue>();
+  };
+  {
+    auto value = constantValue("volume.emission_intensity");
+    auto color = value
+        ? make_handle(value->get_interface<mi::neuraylib::IValue_color>())
+        : mi::base::Handle<const mi::neuraylib::IValue_color>();
+    if (color)
+      for (mi::Size c = 0; c < 3; ++c) {
+        auto channel = make_handle(color->get_value(c));
+        if (!std::isfinite(channel->get_value()) || channel->get_value() != 0.f)
+          volumeError = "nonzero or nonfinite volume emission";
+      }
+  }
+  if (!volumeError.empty())
+    return {{}, {}, std::move(volumeError)};
+  if (cached) {
+    libmdl::ArgumentBlockDescriptor arguments(m_core,
+        compiledMaterial.get(),
+        cached->target.get(),
+        cached->bodyTextures);
+    libmdl::SceneDataDescriptor strings(*cached->target);
+    if (arguments.m_argumentBlock) {
+      VolumeResourceMap resources(
+          transaction.get(), source.arguments, arguments, strings);
+      arguments.m_argumentBlock =
+          make_handle(cached->target->create_argument_block(
+              0, compiledMaterial.get(), &resources));
+      if (!arguments.m_argumentBlock)
+        return {{}, {}, "cannot bind MDL volume class defaults"};
+    }
+    doCommit = true;
+    return {{}, std::move(arguments), {}, std::move(strings)};
+  }
+
+  std::vector<char> volumePtx;
+  std::optional<libmdl::ArgumentBlockDescriptor> volumeArguments;
+  {
+    auto volumeCode = make_handle(m_core->getVolumePtxTargetCode(
+        compiledMaterial.get(), transaction.get()));
+    if (!volumeCode) {
+      volumeError = "failed compiling volume-only coefficient bundle";
+    } else {
+      using TC = mi::neuraylib::ITarget_code;
+      constexpr mi::Uint32 supported = TC::SU_POSITION | TC::SU_NORMAL
+          | TC::SU_GEOMETRY_NORMAL | TC::SU_ANIMATION_TIME | TC::SU_TRANSFORMS
+          | TC::SU_OBJECT_ID;
+      // Check indices before masks: an invalid index otherwise looks unused.
+      if (volumeCode->get_callable_function_count() != 4)
+        volumeError = "invalid volume callable indices";
+      for (mi::Size i = 0; i < volumeCode->get_callable_function_count(); ++i)
+        if (volumeCode->get_callable_function_render_state_usage(i)
+            & ~supported)
+          volumeError = "unsupported MDL volume state dependency";
+      if (volumeError.empty()) {
+        volumeArguments.emplace(m_core,
+            compiledMaterial.get(),
+            volumeCode.get(),
+            textureDescriptors(m_core,
+                coordinator,
+                module.get(),
+                fullMaterialName,
+                volumeCode.get()));
+        volumePtx = libmdl::stitchPTXs(std::vector{
+            nonstd::span{reinterpret_cast<const char *>(ptx::MDLTexture.ptr),
+                ptx::MDLTexture.size},
+            nonstd::span{volumeCode->get_code(), volumeCode->get_code_size()},
+            nonstd::span{reinterpret_cast<const char *>(ptx::MDLVolume.ptr),
+                ptx::MDLVolume.size}});
+      }
+    }
+  }
+
+  doCommit = true;
+  auto strings = volumeArguments
+      ? libmdl::SceneDataDescriptor(*volumeArguments->m_targetCode)
+      : libmdl::SceneDataDescriptor{};
+  return {std::move(volumePtx),
+      std::move(volumeArguments),
+      std::move(volumeError),
+      std::move(strings)};
+}
+
+std::optional<MaterialRegistry::CompileProduct>
+MaterialRegistry::compileMaterial(const std::string &moduleDbName,
+    const std::string &materialName,
+    TaskExecutor &coordinator)
+{
+  using mi::base::make_handle;
+
+  const auto active =
+      m_activeCompiles.fetch_add(1, std::memory_order_relaxed) + 1;
+  auto finishCompile = nonstd::make_scope_exit(
+      [&] { m_activeCompiles.fetch_sub(1, std::memory_order_relaxed); });
+  auto peak = m_maxConcurrentCompiles.load(std::memory_order_relaxed);
+  while (peak < active
+      && !m_maxConcurrentCompiles.compare_exchange_weak(
+          peak, active, std::memory_order_relaxed)) {
+  }
+
+  auto transaction = make_handle(m_core->createTransaction(m_scope.get()));
+  bool doCommit = false;
+  auto finalizeTransaction = nonstd::make_scope_exit([&] {
+    if (doCommit)
+      transaction->commit();
+    else
+      transaction->abort();
+  });
+
+  // Access only: even an idempotent load can enter the shared entity resolver.
+  // The coordinator already selected and committed the exact module to use.
+  auto module = make_handle(
+      transaction->access<mi::neuraylib::IModule>(moduleDbName.c_str()));
+  if (!module.is_valid_interface()) {
+    m_core->logMessage(mi::base::MESSAGE_SEVERITY_ERROR,
+        "Cannot access preloaded module {}",
+        moduleDbName);
+    return std::nullopt;
+  }
+  const std::string moduleName = module->get_mdl_name();
+  const auto fullMaterialName = fmt::format("{}::{}", moduleName, materialName);
+
+  auto functionDef = make_handle(m_core->getFunctionDefinition(
+      module.get(), materialName, transaction.get()));
+  if (!functionDef.is_valid_interface()) {
+    m_core->logMessage(mi::base::MESSAGE_SEVERITY_ERROR,
+        "Cannot find function {} definition in module {}",
+        materialName,
+        moduleName);
+    return std::nullopt;
+  }
+
+  auto compiledMaterial =
+      make_handle(m_core->getCompiledMaterial(functionDef.get()));
+  if (!compiledMaterial.is_valid_interface()) {
+    m_core->logMessage(mi::base::MESSAGE_SEVERITY_ERROR,
+        "Failed compiling material {} for module {}",
+        materialName,
+        moduleName);
+    return std::nullopt;
+  }
+
+  // Get the compiled material hash and its target code. Get the default and
+  // body resources state from that.
+  auto uuid = compiledMaterial->get_hash();
+  auto targetCode = make_handle(m_core->getSurfacePtxTargetCode(
+      compiledMaterial.get(), transaction.get()));
+  if (!targetCode.is_valid_interface()) {
+    m_core->logMessage(mi::base::MESSAGE_SEVERITY_ERROR,
+        "Failed generating PTX target code for material {}",
+        fullMaterialName);
+    return std::nullopt;
+  }
 
   libmdl::ArgumentBlockDescriptor argBlockDesc(m_core,
       compiledMaterial.get(),
       targetCode.get(),
-      std::move(textureDescs));
+      textureDescriptors(m_core,
+          coordinator,
+          module.get(),
+          fullMaterialName,
+          targetCode.get()));
 
   // Build the complete PTX shader on the worker.
   auto ptxBlob = libmdl::stitchPTXs(std::vector{
@@ -378,6 +615,8 @@ MaterialRegistry::compileMaterial(const std::string &moduleDbName,
   doCommit = true;
   return CompileProduct{uuid,
       std::move(ptxBlob),
+      moduleDbName,
+      materialName,
       std::move(emission),
       std::move(argBlockDesc),
       libmdl::SceneDataDescriptor(*targetCode)};
@@ -420,8 +659,36 @@ MaterialRegistry::AcquiredMaterial MaterialRegistry::insertCompiled(
   source.material = {product.uuid,
       std::move(product.argBlockDescriptor),
       slot.sceneData,
-      fullMaterialName};
+      fullMaterialName,
+      std::move(product.moduleDbName),
+      std::move(product.materialName)};
   return source.material;
+}
+
+const MaterialRegistry::VolumeBinding &MaterialRegistry::ensureVolume(
+    const std::string &sourceKey, TaskExecutor &coordinator)
+{
+  auto &source = m_sources.at(sourceKey);
+  if (!source.volume) {
+    auto &slot = m_targetCodes[m_uuidToIndex.at(source.material.uuid)];
+    auto product = compileVolume(source.material,
+        slot.volumeTemplate ? &*slot.volumeTemplate : nullptr,
+        coordinator);
+    if (slot.volumePtxBlob.empty() && !product.ptx.empty()) {
+      const auto &args = *product.arguments;
+      auto &shared = slot.volumeTemplate.emplace();
+      shared.target = args.m_targetCode;
+      for (const auto &tex : args.m_defaultAndBodyTextureDescriptors)
+        if (shared.target->get_texture_is_body_resource(tex.knownIndex + 1))
+          shared.bodyTextures.push_back(tex);
+      slot.volumePtxBlob = std::move(product.ptx);
+      m_lastUpdateTS = libmdl::newTimeStamp();
+    }
+    source.volume.emplace(VolumeBinding{std::move(product.arguments),
+        std::move(product.error),
+        std::move(product.strings)});
+  }
+  return *source.volume;
 }
 
 std::future<MaterialRegistry::AcquiredMaterial>
