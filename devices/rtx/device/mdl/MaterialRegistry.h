@@ -66,12 +66,19 @@ class MaterialRegistry
  public:
   using Uuid = libmdl::Uuid;
 
+  struct VolumeBinding
+  {
+    std::optional<libmdl::ArgumentBlockDescriptor> arguments;
+    std::string error;
+    libmdl::SceneDataDescriptor strings;
+  };
+
   struct AcquiredMaterial
   {
     Uuid uuid{};
     libmdl::ArgumentBlockDescriptor arguments;
     libmdl::SceneDataDescriptor sceneData;
-    std::string sourceKey;
+    std::string sourceKey, moduleDbName, materialName;
   };
 
   MaterialRegistry(libmdl::Core *core);
@@ -100,7 +107,10 @@ class MaterialRegistry
       std::string materialName,
       bool fromCode);
 
-  // Release the exact source acquired, not just the shared class UUID.
+  // Coordinator only. A binding lives until this source's last release,
+  // independently of other sources using the same class implementation.
+  const VolumeBinding &ensureVolume(
+      const std::string &sourceKey, TaskExecutor &coordinator);
   void releaseMaterial(const std::string &sourceKey);
 
   // Lifetime high-water mark measured at compileMaterial entry/exit. Used by
@@ -148,6 +158,8 @@ class MaterialRegistry
   {
     // Preserve empty slots: these indices are the material callable offsets.
     std::vector<std::vector<char>> blobs;
+    // Independent Target Code modules, in the same sparse material-slot order.
+    std::vector<std::vector<char>> volumeBlobs;
     libmdl::TimeStamp timestamp{};
   };
 
@@ -166,9 +178,11 @@ class MaterialRegistry
       if (target.ptxBlob.empty())
         continue;
       std::uint64_t h = 1469598103934665603ull; // FNV-1a offset basis
-      for (char c : target.ptxBlob) {
-        h ^= static_cast<unsigned char>(c);
-        h *= 1099511628211ull; // FNV-1a prime
+      for (const auto *blob : {&target.ptxBlob, &target.volumePtxBlob}) {
+        for (char c : *blob) {
+          h ^= static_cast<unsigned char>(c);
+          h *= 1099511628211ull; // FNV-1a prime
+        }
       }
       acc ^= h;
     }
@@ -181,11 +195,29 @@ class MaterialRegistry
 
  private:
   friend struct MaterialRegistryTestAccess;
+  struct VolumeProduct
+  {
+    std::vector<char> ptx;
+    std::optional<libmdl::ArgumentBlockDescriptor> arguments;
+    std::string error;
+    libmdl::SceneDataDescriptor strings;
+  };
+  // Only body resource IDs are baked into shared PTX. Captured defaults and
+  // their argument bytes belong to each source, not the class slot.
+  struct VolumeTemplate
+  {
+    mi::base::Handle<const mi::neuraylib::ITarget_code> target;
+    std::vector<libmdl::TextureDescriptor> bodyTextures;
+  };
+  VolumeProduct compileVolume(const AcquiredMaterial &source,
+      const VolumeTemplate *cached,
+      TaskExecutor &coordinator);
   // Owned compile output passed from a worker to the coordinator.
   struct CompileProduct
   {
     libmdl::Uuid uuid;
     std::vector<char> ptxBlob;
+    std::string moduleDbName, materialName;
     libmdl::EmissionIR emission;
     libmdl::ArgumentBlockDescriptor argBlockDescriptor;
     libmdl::SceneDataDescriptor sceneData;
@@ -224,6 +256,8 @@ class MaterialRegistry
   {
     std::vector<char> ptxBlob;
     std::size_t sourceCount{}; // distinct live sources sharing this class
+    std::vector<char> volumePtxBlob;
+    std::optional<VolumeTemplate> volumeTemplate;
     // Extracted at compile time, while the compiled material is alive (it is
     // not retained past compilation); evicted with the slot on release.
     libmdl::EmissionIR emission;
@@ -242,6 +276,7 @@ class MaterialRegistry
   {
     AcquiredMaterial material;
     std::size_t users{1}; // acquisitions of this exact source key
+    std::optional<VolumeBinding> volume;
   };
   std::unordered_map<std::string, SourceEntry> m_sources;
   std::unordered_map<libmdl::Uuid, std::size_t, libmdl::UuidHasher>

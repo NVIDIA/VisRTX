@@ -61,9 +61,11 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <set>
 #include <string>
 #include <string_view>
+#include <type_traits>
 
 using namespace std::string_view_literals;
 
@@ -164,17 +166,17 @@ void MDL::discardPendingAcquire()
 void MDL::clearSamplers()
 {
   auto &samplerRegistry = deviceState()->mdl->samplerRegistry;
-  for (auto &samplerDesc : m_samplers) {
-    if (!samplerDesc.sampler)
-      continue;
-    if (samplerDesc.isFromRegistry) {
-      samplerRegistry.releaseSampler(samplerDesc.sampler);
-    } else {
-      samplerDesc.sampler->refDec(helium::INTERNAL);
+  for (auto *samplers : {&m_samplers, &m_volumeSamplers}) {
+    for (auto &samplerDesc : *samplers) {
+      if (!samplerDesc.sampler)
+        continue;
+      if (samplerDesc.isFromRegistry)
+        samplerRegistry.releaseSampler(samplerDesc.sampler);
+      else
+        samplerDesc.sampler->refDec(helium::INTERNAL);
     }
+    samplers->clear();
   }
-
-  m_samplers.clear();
 }
 
 namespace {
@@ -257,6 +259,7 @@ void MDL::finalize()
   syncImplementationIndex();
   validateArgumentNames();
   syncParameters();
+  syncVolumeParameters();
   syncSceneData();
 
   if (m_argumentBlockInstance.has_value()) {
@@ -293,6 +296,129 @@ void MDL::finalize()
   Material::finalize();
 
   refreshEmissionLightSet();
+}
+
+// Texture IDs can also occur inside a captured array or struct.
+static void collectTextureOffsets(
+    const mi::neuraylib::ITarget_value_layout &layout,
+    mi::neuraylib::Target_value_layout_state state,
+    std::vector<size_t> &offsets)
+{
+  for (mi::Size i = 0; i < layout.get_num_elements(state); ++i) {
+    auto child = layout.get_nested_state(i, state);
+    mi::neuraylib::IValue::Kind kind;
+    mi::Size size;
+    const auto offset = layout.get_layout(kind, size, child);
+    if (kind == mi::neuraylib::IValue::VK_TEXTURE)
+      offsets.push_back(offset);
+    else if (kind == mi::neuraylib::IValue::VK_ARRAY
+        || kind == mi::neuraylib::IValue::VK_STRUCT)
+      collectTextureOffsets(layout, child, offsets);
+  }
+}
+
+void MDL::prepareVolume()
+{
+  if (!m_volumePending)
+    return;
+  auto &mdl = *deviceState()->mdl;
+  auto binding = mdl.coordinator.invokeSerial([&] {
+    return mdl.materialRegistry.ensureVolume(
+        m_acquiredSourceKey, mdl.coordinator);
+  });
+  m_volumePending = false;
+  m_volumeError = binding.error;
+  if (!binding.arguments)
+    return;
+  m_volumeSceneData = std::move(binding.strings);
+  m_volumeArgumentBlockInstance = mdl.coordinator.invokeSerial([&] {
+    return mdl.materialRegistry.createArgumentBlock(*binding.arguments);
+  });
+  acquireDefaults(*binding.arguments, m_volumeSamplers);
+  const auto &args = *binding.arguments;
+  if (args.m_argumentBlockLayout.is_valid_interface())
+    collectTextureOffsets(
+        *args.m_argumentBlockLayout.get(), {}, m_volumeTextureOffsets);
+  for (const auto &texture : args.m_defaultAndBodyTextureDescriptors) {
+    const uint32_t id = texture.knownIndex + 1;
+    if (id < args.m_targetCode->get_texture_count()
+        && args.m_targetCode->get_texture_is_body_resource(id))
+      m_volumeBodyTextureIds.push_back(id);
+  }
+  syncVolumeParameters();
+  upload();
+}
+
+void MDL::syncVolumeParameters()
+{
+  syncParameters(true);
+  while (!m_volumeSamplers.empty() && m_volumeSamplers.back().free())
+    m_volumeSamplers.pop_back();
+  m_volumeTextureSlots.clear();
+  if (!m_volumeArgumentBlockInstance) {
+    m_volumeArgBlockBuffer.reset();
+    return;
+  }
+
+  // Reserve IDs baked into the generated code. Captured IDs are relocatable:
+  // pack only the resources referenced by the live argument block, leaving
+  // the CPU defaults in their original slots for the next reset.
+  std::map<Sampler *, uint32_t> assigned;
+  for (auto id : m_volumeBodyTextureIds) {
+    if (m_volumeTextureSlots.size() < id)
+      m_volumeTextureSlots.resize(id);
+    m_volumeTextureSlots[id - 1] = id;
+    assigned.emplace(m_volumeSamplers[id - 1].sampler, id);
+  }
+  const auto bytes = m_volumeArgumentBlockInstance->getArgumentBlockData();
+  if (bytes.empty()) {
+    m_volumeArgBlockBuffer.reset();
+    return;
+  }
+  if (m_volumeTextureOffsets.empty()) {
+    m_volumeArgBlockBuffer.upload(bytes.data(), bytes.size());
+    return;
+  }
+  std::vector<std::byte> packed(bytes.begin(), bytes.end());
+  size_t next = 0;
+  for (auto offset : m_volumeTextureOffsets) {
+    uint32_t id;
+    std::memcpy(&id, packed.data() + offset, sizeof(id));
+    if (!id)
+      continue;
+    auto *sampler = m_volumeSamplers[id - 1].sampler;
+    uint32_t gpuId = 0;
+    if (sampler) {
+      auto [entry, inserted] = assigned.emplace(sampler, 0);
+      if (inserted) {
+        while (next < m_volumeTextureSlots.size() && m_volumeTextureSlots[next])
+          ++next;
+        if (next == m_volumeTextureSlots.size())
+          m_volumeTextureSlots.push_back(id);
+        else
+          m_volumeTextureSlots[next] = id;
+        entry->second = ++next;
+      }
+      gpuId = entry->second;
+    }
+    std::memcpy(packed.data() + offset, &gpuId, sizeof(gpuId));
+  }
+  m_volumeArgBlockBuffer.upload(packed);
+}
+
+uint32_t MDL::volumeFieldId(std::string_view name) const
+{
+  return m_volumeSceneData.find(name).value_or(~0u);
+}
+
+const char *MDL::volumeError() const
+{
+  if (!m_volumeError.empty())
+    return m_volumeError.c_str();
+  if (m_volumeTextureSlots.size()
+      > std::extent_v<decltype(MaterialGPUData::MDL::volumeSamplers)>)
+    return "too many MDL volume texture resources";
+  return nullptr;
 }
 
 bool MDL::emissionIsSampleable() const
@@ -339,7 +465,6 @@ void MDL::syncSource()
   }
 
   auto &materialRegistry = deviceState()->mdl->materialRegistry;
-  auto &samplerRegistry = deviceState()->mdl->samplerRegistry;
   auto &coordinator = deviceState()->mdl->coordinator;
 
   mdl::MaterialRegistry::AcquiredMaterial acquired;
@@ -434,6 +559,7 @@ void MDL::syncSource()
         sourceType.c_str());
   }
 
+  const bool sourceFailed = acquired.uuid == libmdl::Uuid{};
   // Any failure path falls back to the default material so a committed MDL
   // material always ends up with a valid argument block.
   if (acquired.uuid == libmdl::Uuid{}) {
@@ -463,6 +589,13 @@ void MDL::syncSource()
   m_uuid = acquired.uuid;
   m_argumentBlockInstance = coordinator.invokeSerial(
       [&] { return materialRegistry.createArgumentBlock(acquired.arguments); });
+  m_volumePending = !sourceFailed;
+  m_volumeError =
+      sourceFailed ? "invalid MDL material source" : "volume not prepared";
+  m_volumeSceneData = {};
+  m_volumeArgumentBlockInstance.reset();
+  m_volumeBodyTextureIds.clear();
+  m_volumeTextureOffsets.clear();
   m_sceneDataInstance.emplace(acquired.sceneData);
   // A fresh instance may be entirely unbound and report no CPU-table change.
   // Discard the previous source's GPU table so the initial upload still runs.
@@ -472,24 +605,28 @@ void MDL::syncSource()
 
   // Decode this material's texture files in parallel (one material can
   // reference many) before creating the samplers serially below.
-  samplerRegistry.stageDecodeBatch(
-      coordinator, acquired.arguments.m_defaultAndBodyTextureDescriptors);
+  acquireDefaults(acquired.arguments, m_samplers);
+}
 
-  for (auto textureDesc :
-      acquired.arguments.m_defaultAndBodyTextureDescriptors) {
+void MDL::acquireDefaults(const libmdl::ArgumentBlockDescriptor &arguments,
+    std::vector<SamplerDesc> &samplers)
+{
+  auto &samplerRegistry = deviceState()->mdl->samplerRegistry;
+  auto &coordinator = deviceState()->mdl->coordinator;
+  samplerRegistry.stageDecodeBatch(
+      coordinator, arguments.m_defaultAndBodyTextureDescriptors);
+  for (auto textureDesc : arguments.m_defaultAndBodyTextureDescriptors) {
     auto sampler = samplerRegistry.acquireSampler(textureDesc);
     if (!sampler) {
       reportMessage(ANARI_SEVERITY_WARNING,
           "Failed to acquire default texture '%s' for material %s",
           textureDesc.url.c_str(),
-          source.c_str());
-      continue;
+          m_source.c_str());
     }
     auto index = textureDesc.knownIndex;
-    if (m_samplers.size() <= index) {
-      m_samplers.resize(index + 1);
-    }
-    m_samplers[textureDesc.knownIndex] = {sampler, textureDesc.url, true};
+    if (samplers.size() <= index)
+      samplers.resize(index + 1);
+    samplers[index] = {sampler, textureDesc.url, true, true};
   }
 }
 
@@ -524,10 +661,13 @@ void MDL::validateArgumentNames()
   }
 }
 
-void MDL::syncParameters()
+void MDL::syncParameters(bool volume)
 {
-  if (m_argumentBlockInstance.has_value()) {
-    auto &argumentBlockInstance = *m_argumentBlockInstance;
+  auto &samplers = volume ? m_volumeSamplers : m_samplers;
+  auto &instance =
+      volume ? m_volumeArgumentBlockInstance : m_argumentBlockInstance;
+  if (instance.has_value()) {
+    auto &argumentBlockInstance = *instance;
     for (auto &&[name, type] : argumentBlockInstance.enumerateArguments()) {
       auto sourceParamAny = m_parameterMap.find(name) != m_parameterMap.end()
           ? m_parameterMap[name]
@@ -539,10 +679,11 @@ void MDL::syncParameters()
 
         // Handle the texture case where we might have resources to cleanup
         if (type == libmdl::ArgumentBlockDescriptor::ArgumentType::Texture) {
-          if (auto it = find_if(begin(m_samplers),
-                  end(m_samplers),
-                  [name = name](auto &p) { return p.name == name; });
-              it != end(m_samplers)) {
+          if (auto it = find_if(begin(samplers),
+                  end(samplers),
+                  [name = name](
+                      auto &p) { return !p.fixedIndex && p.name == name; });
+              it != end(samplers)) {
             if (it->sampler) {
               if (it->isFromRegistry) {
                 auto &samplerRegistry = deviceState()->mdl->samplerRegistry;
@@ -666,37 +807,30 @@ void MDL::syncParameters()
         }
         }
 
-        if (sampler) {
-          // Find a valid slot for out sampler.
-          // Check if this input if already bound and then release it
-          auto it = std::find_if(begin(m_samplers),
-              end(m_samplers),
-              [&paramName = name](
-                  const SamplerDesc &desc) { return desc.name == paramName; });
-          if (it != end(m_samplers)) {
-            // Found, release
-            if (it->sampler) {
-              if (it->isFromRegistry) {
-                samplerRegistry.releaseSampler(it->sampler);
-              } else {
-                it->sampler->refDec(helium::INTERNAL);
-              }
-            }
-          } else {
-            // Search for a free slot to reuse
-            it = std::find(begin(m_samplers), end(m_samplers), SamplerDesc{});
-          }
-
-          if (it == end(m_samplers)) {
-            it = m_samplers.insert(it, {sampler, name, samplerIsFromRegistry});
-          } else {
-            *it = {sampler, name, samplerIsFromRegistry};
-          }
-
-          int index = distance(std::begin(m_samplers), it);
-          argumentBlockInstance.setValue(
-              name, index + 1); // MDL starts counting at 1, 0 being invalid.
+        auto it = std::find_if(begin(samplers),
+            end(samplers),
+            [&paramName = name](const SamplerDesc &desc) {
+              return !desc.fixedIndex && desc.name == paramName;
+            });
+        if (it != end(samplers)) {
+          if (it->isFromRegistry)
+            samplerRegistry.releaseSampler(it->sampler);
+          else
+            it->sampler->refDec(helium::INTERNAL);
+          *it = {};
         }
+        if (!sampler) {
+          argumentBlockInstance.setValue(name, 0); // MDL invalid texture ID
+          break;
+        }
+        if (it == end(samplers))
+          it = std::find_if(begin(samplers), end(samplers), [](const auto &s) {
+            return s.free();
+          });
+        if (it == end(samplers))
+          it = samplers.emplace(it);
+        *it = {sampler, name, samplerIsFromRegistry};
+        argumentBlockInstance.setValue(name, int(it - samplers.begin()) + 1);
         break;
       }
       default: {
@@ -756,6 +890,8 @@ MaterialGPUData MDL::gpuData() const
       : uint32_t(SbtCallableEntryPoints::Last)
           + m_implementationIndex * uint32_t(SurfaceShaderEntryPoints::Count);
 
+  retval.materialData.mdl.volumeArgBlock =
+      m_volumeArgBlockBuffer.ptrAs<const char>();
   retval.materialData.mdl.sceneData =
       m_sceneDataBuffer.ptrAs<const MDLSceneDataBinding>();
   retval.materialData.mdl.numSceneData = m_sceneDataInstance
@@ -769,7 +905,7 @@ MaterialGPUData MDL::gpuData() const
         std::end(retval.materialData.mdl.samplers),
         DeviceObjectIndex(~0));
     std::transform(cbegin(m_samplers),
-        cend(m_samplers),
+        cbegin(m_samplers) + retval.materialData.mdl.numSamplers,
         std::begin(retval.materialData.mdl.samplers),
         [](const auto &v) {
           return v.sampler ? v.sampler->index() : DeviceObjectIndex(~0);
@@ -780,6 +916,21 @@ MaterialGPUData MDL::gpuData() const
         : nullptr;
   }
 
+  auto &md = retval.materialData.mdl;
+  md.numVolumeSamplers =
+      size(m_volumeTextureSlots) <= std::size(md.volumeSamplers)
+      ? size(m_volumeTextureSlots)
+      : 0;
+  std::fill(std::begin(md.volumeSamplers),
+      std::end(md.volumeSamplers),
+      DeviceObjectIndex(~0));
+  std::transform(cbegin(m_volumeTextureSlots),
+      cbegin(m_volumeTextureSlots) + md.numVolumeSamplers,
+      std::begin(md.volumeSamplers),
+      [&](uint32_t id) {
+        auto *sampler = id ? m_volumeSamplers[id - 1].sampler : nullptr;
+        return sampler ? sampler->index() : DeviceObjectIndex(~0);
+      });
   return retval;
 }
 

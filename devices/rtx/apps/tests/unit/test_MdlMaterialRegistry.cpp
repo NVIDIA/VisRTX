@@ -2,18 +2,22 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 #include "../MdlModuleReuseFixture.h"
+#include "../MdlVolumeTextureFixture.h"
 #include "libmdl/source_name_utils.h"
 #include "mdl/MaterialRegistry.h"
 
+#include <mi/base/interface_implement.h>
 #include <mi/neuraylib/imdle_api.h>
 #include <mi/neuraylib/istring.h>
 #include <mi/neuraylib/istructure.h>
 #include <nonstd/scope.hpp>
 
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <stdexcept>
 
 namespace fs = std::filesystem;
@@ -22,6 +26,18 @@ using visrtx::TaskExecutor;
 using visrtx::libmdl::Core;
 using visrtx::libmdl::Uuid;
 using visrtx::mdl::MaterialRegistry;
+
+// Defined in the test executable only. This counts registry-owned source
+// descriptors, not modules retained by the SDK database or process RSS.
+namespace visrtx::mdl {
+struct MaterialRegistryTestAccess
+{
+  static size_t sourceCount(const MaterialRegistry &r)
+  {
+    return r.m_sources.size();
+  }
+};
+} // namespace visrtx::mdl
 
 namespace {
 
@@ -47,10 +63,13 @@ void writeFile(const fs::path &path, const std::string &contents)
   check(bool(file), "cannot write test fixture");
 }
 
-void testLayoutLifetime()
+void testLayoutLifetime(bool volume)
 {
   Core core;
-  const std::string code = R"mdl(mdl 1.6; import ::df::*;
+  const std::string code = volume ? R"mdl(mdl 1.10;
+export material main(uniform float sigma=0.2) = material(volume: material_volume(
+    scattering_coefficient: color(sigma), scattering: vdf()));
+)mdl" : R"mdl(mdl 1.6; import ::df::*;
 export material main(uniform color tint=color(0.2)) = material(
     surface: material_surface(scattering: df::diffuse_reflection_bsdf(tint)));
 )mdl";
@@ -64,8 +83,9 @@ export material main(uniform color tint=color(0.2)) = material(
   auto m = make_handle(core.getCompiledMaterial(def.get()));
   check(bool(m), "failed to compile layout fixture");
 
-  auto target = make_handle(core.getSurfacePtxTargetCode(m.get(), tx.get()));
-  check(bool(target), "missing surface target");
+  auto target = make_handle(volume ? core.getVolumePtxTargetCode(m.get(), tx.get())
+                                   : core.getSurfacePtxTargetCode(m.get(), tx.get()));
+  check(bool(target), "missing target");
 
   // Creating and dropping a source descriptor must give back its SDK layout
   // reference. Compare to the same getter without a descriptor, not an
@@ -97,7 +117,8 @@ void testSnapshot(MaterialRegistry &registry, TaskExecutor &coordinator)
     return result;
   };
   auto release = [&](const auto &material) {
-    coordinator.invokeSerial([&] { registry.releaseMaterial(material.sourceKey); });
+    coordinator.invokeSerial(
+        [&] { registry.releaseMaterial(material.sourceKey); });
   };
   auto snapshot = [&] {
     return coordinator.invokeSerial([&] { return registry.ptxSnapshot(); });
@@ -113,6 +134,45 @@ void testSnapshot(MaterialRegistry &registry, TaskExecutor &coordinator)
   const auto secondIndex = index(second);
   check(firstIndex != secondIndex, "test materials unexpectedly deduplicated");
   auto captured = snapshot();
+  check(captured.volumeBlobs.at(firstIndex).empty(),
+      "surface-only acquire generated volume PTX");
+  auto alias = registry
+                   .acquireMaterialAsync(
+                       coordinator, source(2) + "\n// alias", "test", true)
+                   .get();
+  check(alias.uuid == first.uuid && alias.sourceKey != first.sourceKey,
+      "alias fixture must share a class");
+  // Independent callers, not work on the executor pool. Only the coordinator
+  // may create bindings and publish the one shared implementation.
+  auto prepare = [&](std::string key) {
+    return std::async(std::launch::async, [&, key] {
+      return coordinator.invokeSerial([&] {
+        check(registry.ensureVolume(key, coordinator).arguments.has_value(),
+            "first volume binding failed");
+        return registry.getLastUpdateTime();
+      });
+    });
+  };
+  auto firstRequest = prepare(first.sourceKey);
+  auto duplicate = prepare(first.sourceKey);
+  auto aliasRequest = prepare(alias.sourceKey);
+  const auto published = firstRequest.get();
+  check(duplicate.get() == published && aliasRequest.get() == published,
+      "concurrent first use published the same implementation twice");
+  coordinator.invokeSerial([&] {
+    const auto activated = registry.ptxSnapshot();
+    check(!activated.volumeBlobs.at(firstIndex).empty()
+            && activated.timestamp > captured.timestamp,
+        "first volume use did not publish PTX");
+    const auto &a = registry.ensureVolume(first.sourceKey, coordinator);
+    const auto &b = registry.ensureVolume(alias.sourceKey, coordinator);
+    const auto &reuse = registry.ensureVolume(first.sourceKey, coordinator);
+    check(&reuse == &a && registry.getLastUpdateTime() == published,
+        "second volume use did not reuse first binding");
+    check(a.arguments->m_targetCode.get() == b.arguments->m_targetCode.get(),
+        "same class generated two volume targets");
+  });
+  release(alias);
   const auto savedBytes = captured.blobs;
   check(!savedBytes.at(firstIndex).empty(), "missing first PTX blob");
   check(!savedBytes.at(secondIndex).empty(), "missing second PTX blob");
@@ -124,6 +184,8 @@ void testSnapshot(MaterialRegistry &registry, TaskExecutor &coordinator)
   check(hole.timestamp > captured.timestamp, "release did not advance version");
   check(hole.blobs.size() == savedBytes.size(), "snapshot compacted slots");
   check(hole.blobs.at(firstIndex).empty(), "released slot was not empty");
+  check(hole.volumeBlobs.at(firstIndex).empty(),
+      "released volume slot was not empty");
   check(hole.blobs.at(secondIndex) == savedBytes.at(secondIndex),
       "release changed another slot");
 
@@ -182,7 +244,127 @@ void testModuleReuseFixture(
   });
 }
 
-void testSourceLifetime(MaterialRegistry &registry, TaskExecutor &coordinator)
+void testTextureAliases(
+    Core &core, MaterialRegistry &registry, TaskExecutor &coordinator)
+{
+  MdlVolumeTextureFixture files;
+  std::array<fs::path, 1> paths{files.root};
+  core.setMdlSearchPaths(paths);
+  for (int first : {0, 1}) {
+    // A third key names the first file by path: its captured defaults are
+    // already known to the target, but their old IDs are not body slots.
+    std::array<MaterialRegistry::AcquiredMaterial, 3> materials;
+    visrtx::libmdl::TimeStamp published{};
+    for (int request = 0; request < 3; ++request) {
+      const int alias = request == 1 ? 1 - first : first;
+      const auto module = "resources" + std::to_string(alias);
+      auto &m = materials[request];
+      m = registry
+              .acquireMaterialAsync(coordinator,
+                  request == 2 ? (files.root / (module + ".mdl")).string()
+                               : "::" + module,
+                  "main",
+                  false)
+              .get();
+      check(m.uuid != Uuid{}, "failed to acquire textured alias");
+      coordinator.invokeSerial([&] {
+        const auto &v = registry.ensureVolume(m.sourceKey, coordinator);
+        check(bool(v.arguments), "failed to bind textured volume");
+        const auto &args = *v.arguments;
+        const auto &textures = args.m_defaultAndBodyTextureDescriptors;
+        const auto &target = *args.m_targetCode;
+        if (!request)
+          published = registry.getLastUpdateTime();
+        check(registry.getLastUpdateTime() == published,
+            "binding a source alias invalidated the SBT");
+        unsigned body = 0;
+        for (mi::Size i = 1; i < target.get_texture_count(); ++i)
+          body += target.get_texture_is_body_resource(i);
+        std::printf("alias %d target textures %zu body %u bound %zu\n",
+            alias,
+            size_t(target.get_texture_count()) - 1,
+            body,
+            textures.size());
+        check(textures.size() == files.count,
+            "volume retained unrelated default textures");
+        for (int i = 0; i < files.count; ++i) {
+          const auto name = "t" + std::to_string(i);
+          uint32_t id = 0;
+          std::memcpy(&id,
+              args.m_argumentBlock->get_data()
+                  + args.m_nameToArgbBlockLayout.at(name).offset,
+              sizeof(id));
+          auto it = std::find_if(textures.begin(),
+              textures.end(),
+              [&](const auto &t) { return t.knownIndex + 1 == id; });
+          check(it != textures.end()
+                  && fs::path(it->url).filename()
+                      == name + std::to_string(alias) + ".ppm",
+              "volume texture argument did not address its source's image");
+        }
+      });
+    }
+    check(materials[0].uuid == materials[1].uuid
+            && materials[0].uuid == materials[2].uuid,
+        "textures did not share a class");
+    coordinator.invokeSerial([&] {
+      for (auto &m : materials)
+        registry.releaseMaterial(m.sourceKey);
+    });
+  }
+
+  // Retire the first source *before* binding its sibling. Its captured
+  // texture belongs to that source, while the PTX literal's ID must survive.
+  auto a =
+      registry
+          .acquireMaterialAsync(coordinator, "::shared_resources", "m0", false)
+          .get();
+  auto b =
+      registry
+          .acquireMaterialAsync(coordinator, "::shared_resources", "m1", false)
+          .get();
+  check(a.uuid != Uuid{} && a.uuid == b.uuid,
+      "body fixture did not share a class");
+  coordinator.invokeSerial([&] {
+    auto bind =
+        [&](const auto &m) -> const visrtx::libmdl::ArgumentBlockDescriptor & {
+      const auto &binding = registry.ensureVolume(m.sourceKey, coordinator);
+      check(bool(binding.arguments), "missing body fixture binding");
+      return *binding.arguments;
+    };
+    const auto &first = bind(a);
+    const auto *target = first.m_targetCode.get();
+    size_t bodyId = 0;
+    for (const auto &tex : first.m_defaultAndBodyTextureDescriptors)
+      if (target->get_texture_is_body_resource(tex.knownIndex + 1)
+          && fs::path(tex.url).filename() == "t00.ppm")
+        bodyId = tex.knownIndex + 1;
+    std::printf("shared texture target: %zu entries, literal body ID %zu\n",
+        size_t(target->get_texture_count()) - 1,
+        bodyId);
+    check(bodyId != 0, "expected shared body literal in target");
+    registry.releaseMaterial(a.sourceKey);
+    a = {};
+    const auto &next = bind(b);
+    check(next.m_targetCode.get() == target, "recompiled surviving sibling");
+    const auto &textures = next.m_defaultAndBodyTextureDescriptors;
+    uint32_t captured = 0;
+    std::memcpy(&captured,
+        next.m_argumentBlock->get_data()
+            + next.m_nameToArgbBlockLayout.at("t").offset,
+        sizeof(captured));
+    std::printf("surviving sibling: captured ID %u, %zu bound textures\n",
+        captured,
+        textures.size());
+    check(textures.size() == 1 && captured == bodyId
+            && textures.front().knownIndex + 1 == bodyId
+            && fs::path(textures.front().url).filename() == "t00.ppm",
+        "retired source broke body or captured resource");
+    registry.releaseMaterial(b.sourceKey);
+  });
+}
+
+void testSurfaceSourceLifetime(MaterialRegistry &registry, TaskExecutor &coordinator)
 {
   auto acquire = [&](bool alias) {
     return registry.acquireMaterialAsync(coordinator,
@@ -214,6 +396,72 @@ void testSourceLifetime(MaterialRegistry &registry, TaskExecutor &coordinator)
     registry.releaseMaterial(sibling.sourceKey);
     check(registry.numRegisteredMaterials() == 0
             && registry.getLastUpdateTime() > before.timestamp,
+        "last source release did not retire the class");
+  });
+}
+
+void testSourceLifetime(MaterialRegistry &registry, TaskExecutor &coordinator)
+{
+  auto acquire = [&](int value) {
+    const auto code = "mdl 1.10; export material main(uniform color j=color("
+        + std::to_string(value)
+        + ".0))=material(volume:material_volume(emission_intensity:j));";
+    return registry.acquireMaterialAsync(coordinator, code, "main", true);
+  };
+  auto prepare = [&](const auto &m, int value) {
+    const auto &v = registry.ensureVolume(m.sourceKey, coordinator);
+    check(bool(v.arguments), "alias volume binding missing");
+    const auto argument =
+        registry.createArgumentBlock(*v.arguments)->getFloat3Value("j");
+    check(argument && (*argument)[0] == value,
+        "alias lost its own captured default");
+    return v.arguments->m_targetCode.get();
+  };
+  auto count = [&] {
+    return visrtx::mdl::MaterialRegistryTestAccess::sourceCount(registry);
+  };
+  auto pinned = acquire(1).get();
+  const auto *target =
+      coordinator.invokeSerial([&] { return prepare(pinned, 1); });
+  const auto published =
+      coordinator.invokeSerial([&] { return registry.getLastUpdateTime(); });
+  constexpr int aliases = 12;
+  for (int i = 2; i < aliases + 2; ++i) {
+    // Two independent outstanding acquires, then a definite name cache hit.
+    auto pending = acquire(i);
+    auto other = acquire(i);
+    auto a = pending.get(), b = other.get(), c = acquire(i).get();
+    check(a.uuid == pinned.uuid && b.sourceKey == a.sourceKey
+            && c.sourceKey == a.sourceKey,
+        "churn fixture did not share a class/name");
+    coordinator.invokeSerial([&] {
+      check(prepare(a, i) == target, "churn recompiled the shared volume PTX");
+      registry.releaseMaterial(b.sourceKey);
+      registry.releaseMaterial(a.sourceKey);
+      check(prepare(c, i) == target, "release evicted another user's binding");
+      registry.releaseMaterial(c.sourceKey);
+      check(prepare(pinned, 1) == target
+              && registry.getLastUpdateTime() == published,
+          "source release invalidated the pinned class");
+    });
+  }
+  coordinator.invokeSerial([&] {
+    std::printf(
+        "registry retains %zu source bindings after %d retired aliases (one pinned)\n",
+        count(),
+        aliases);
+    check(
+        count() == 1, "registry retained retired aliases of the pinned class");
+  });
+  auto again = acquire(2).get();
+  coordinator.invokeSerial([&] {
+    registry.releaseMaterial(pinned.sourceKey);
+    check(count() == 1 && prepare(again, 2) == target
+            && registry.getLastUpdateTime() == published,
+        "reacquired alias lost shared implementation when first source retired");
+    registry.releaseMaterial(again.sourceKey);
+    check(count() == 0 && registry.numRegisteredMaterials() == 0
+            && registry.getLastUpdateTime() > published,
         "last source release did not retire the class");
   });
 }
@@ -300,8 +548,15 @@ export material test() = material(surface: material_surface(
           .get();
   check(mdle.uuid != Uuid{}, "MDLE acquire failed");
   coordinator.invokeSerial([&] {
-    for (const auto &material : acquired)
+    for (const auto &material : acquired) {
+      check(registry.ensureVolume(material.sourceKey, coordinator)
+                .arguments.has_value(),
+          "volume target generation failed");
       registry.releaseMaterial(material.sourceKey);
+    }
+    check(registry.ensureVolume(mdle.sourceKey, coordinator)
+              .arguments.has_value(),
+        "MDLE volume target generation failed");
     registry.releaseMaterial(mdle.sourceKey);
   });
   check(coordinator.invokeSerial([&] {
@@ -323,14 +578,17 @@ int main()
     fs::remove_all(root, ignored);
   });
   try {
-    testLayoutLifetime();
+    testLayoutLifetime(false);
+    testLayoutLifetime(true);
     Core core;
     MaterialRegistry registry(&core);
     TaskExecutor coordinator(4);
-    testSourceLifetime(registry, coordinator);
+    testSurfaceSourceLifetime(registry, coordinator);
     testSnapshot(registry, coordinator);
     testModuleReuseFixture(registry, coordinator);
     testSources(core, registry, coordinator, root);
+    testTextureAliases(core, registry, coordinator);
+    testSourceLifetime(registry, coordinator);
   } catch (const std::exception &e) {
     std::fprintf(stderr, "FAIL: %s\n", e.what());
     return 1;
