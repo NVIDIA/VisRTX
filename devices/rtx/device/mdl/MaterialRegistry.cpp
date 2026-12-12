@@ -235,7 +235,7 @@ MaterialRegistry::compileMaterial(const std::string &moduleDbName,
   // body resources state from that.
   auto uuid = compiledMaterial->get_hash();
   auto targetCode = make_handle(
-      m_core->getPtxTargetCode(compiledMaterial.get(), transaction.get()));
+      m_core->getSurfacePtxTargetCode(compiledMaterial.get(), transaction.get()));
   std::vector<libmdl::TextureDescriptor> textureDescs;
   if (!targetCode.is_valid_interface()) {
     m_core->logMessage(mi::base::MESSAGE_SEVERITY_ERROR,

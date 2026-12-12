@@ -22,6 +22,13 @@ enum class MaterialAttribute : uint8_t
   UNKNOWN
 };
 
+// Optional varying scalar supplied by the current material evaluation.
+struct MDLSceneDataFloat
+{
+  uint32_t id;
+  float value;
+};
+
 struct MDLSceneDataBinding
 {
   MaterialAttribute attribute{MaterialAttribute::UNKNOWN};

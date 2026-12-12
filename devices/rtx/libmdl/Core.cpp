@@ -748,10 +748,26 @@ mi::neuraylib::ICompiled_material *Core::getCompiledMaterial(
   return compiledMaterial;
 }
 
-const mi::neuraylib::ITarget_code *Core::getPtxTargetCode(
+const mi::neuraylib::ITarget_code *Core::getSurfacePtxTargetCode(
     const mi::neuraylib::ICompiled_material *compiledMaterial,
     mi::neuraylib::ITransaction *transaction)
 {
+  return compileTarget(compiledMaterial, transaction, TargetRole::Surface);
+}
+
+const mi::neuraylib::ITarget_code *Core::getVolumePtxTargetCode(
+    const mi::neuraylib::ICompiled_material *compiledMaterial,
+    mi::neuraylib::ITransaction *transaction)
+{
+  return compileTarget(compiledMaterial, transaction, TargetRole::Volume);
+}
+
+const mi::neuraylib::ITarget_code *Core::compileTarget(
+    const mi::neuraylib::ICompiled_material *compiledMaterial,
+    mi::neuraylib::ITransaction *transaction,
+    TargetRole role)
+{
+  const bool volume = role != TargetRole::Surface;
   auto backendApi = make_handle(
       m_neuray->get_api_component<mi::neuraylib::IMdl_backend_api>());
 
@@ -762,8 +778,11 @@ const mi::neuraylib::ITarget_code *Core::getPtxTargetCode(
 
   ptxBackend->set_option(
       "num_texture_spaces", std::to_string(kNumTextureSpaces).c_str());
-  ptxBackend->set_option(
-      "num_texture_results", std::to_string(kNumTextureResults).c_str());
+  // Volume lookups have observable validation effects. Do not pre-evaluate
+  // expressions into the initializer's texture-result cache, or strictly
+  // evaluate both DAG ternary arms: an MDL presence guard must remain lazy.
+  ptxBackend->set_option("num_texture_results",
+      std::to_string(volume ? 0 : kNumTextureResults).c_str());
   ptxBackend->set_option_binary("llvm_renderer_module", nullptr, 0);
   ptxBackend->set_option("visible_functions", "");
 
@@ -772,6 +791,8 @@ const mi::neuraylib::ITarget_code *Core::getPtxTargetCode(
   ptxBackend->set_option("lambda_return_mode", "value");
   ptxBackend->set_option("texture_runtime_with_derivs", "off");
   ptxBackend->set_option("inline_aggressively", "on");
+  if (volume)
+    ptxBackend->set_option("eval_dag_ternary_strictly", "off");
   ptxBackend->set_option("opt_level", "2");
   ptxBackend->set_option("enable_exceptions", "off");
   // Generate the BSDF auxiliary function (albedo + normal) so the albedo AOV /
@@ -802,6 +823,15 @@ const mi::neuraylib::ITarget_code *Core::getPtxTargetCode(
       {"geometry.cutout_opacity", "mdlOpacity"},
   };
 
+  mi::neuraylib::Target_function_description volumeFunctions[] = {
+      {"init", "mdlVolumeInit"},
+      {"volume.absorption_coefficient", "mdlVolumeAbsorption"},
+      {"volume.scattering_coefficient", "mdlVolumeScattering"},
+      {"volume.emission_intensity", "mdlVolumeEmission"},
+  };
+  if (volume)
+    executionContext->set_option("include_geometry_normal", false);
+
   // Generate target code for the compiled material
   auto linkUnit = make_handle(
       ptxBackend->create_link_unit(transaction, executionContext.get()));
@@ -810,8 +840,8 @@ const mi::neuraylib::ITarget_code *Core::getPtxTargetCode(
   // auxiliary function (mdlBsdf_auxiliary: albedo + normal) because
   // enable_auxiliary is on.
   linkUnit->add_material(compiledMaterial,
-      std::data(materialFunctions),
-      std::size(materialFunctions),
+      volume ? std::data(volumeFunctions) : std::data(materialFunctions),
+      volume ? std::size(volumeFunctions) : std::size(materialFunctions),
       executionContext.get());
 
   if (!logExecutionContextMessages(executionContext.get()))

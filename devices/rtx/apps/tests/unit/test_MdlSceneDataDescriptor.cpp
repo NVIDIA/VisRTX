@@ -69,7 +69,8 @@ SceneDataDescriptor extract(Core &core,
   require(definition.is_valid_interface(), "could not find test material");
   auto compiled = make_handle(core.getCompiledMaterial(definition.get()));
   require(compiled.is_valid_interface(), "could not compile test material");
-  auto target = make_handle(core.getPtxTargetCode(compiled.get(), transaction));
+  auto target =
+      make_handle(core.getSurfacePtxTargetCode(compiled.get(), transaction));
   require(target.is_valid_interface(), "could not generate target code");
 
   SceneDataDescriptor descriptor(*target);
