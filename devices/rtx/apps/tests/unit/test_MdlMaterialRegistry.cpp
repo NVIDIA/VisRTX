@@ -63,30 +63,9 @@ void writeFile(const fs::path &path, const std::string &contents)
   check(bool(file), "cannot write test fixture");
 }
 
-void testLayoutLifetime(bool volume)
+template <typename Material, typename Target>
+void checkLayoutLifetime(Core &core, const Material &m, const Target &target)
 {
-  Core core;
-  const std::string code = volume ? R"mdl(mdl 1.10;
-export material main(uniform float sigma=0.2) = material(volume: material_volume(
-    scattering_coefficient: color(sigma), scattering: vdf()));
-)mdl" : R"mdl(mdl 1.6; import ::df::*;
-export material main(uniform color tint=color(0.2)) = material(
-    surface: material_surface(scattering: df::diffuse_reflection_bsdf(tint)));
-)mdl";
-  auto tx = make_handle(core.createTransaction());
-  auto abort = nonstd::make_scope_exit([&] { tx->abort(); });
-  auto module = make_handle(core.loadModuleFromString(
-      visrtx::libmdl::makeInlineModuleName(code), code, tx.get()));
-  check(bool(module), "failed to load layout fixture");
-  auto def =
-      make_handle(core.getFunctionDefinition(module.get(), "main", tx.get()));
-  auto m = make_handle(core.getCompiledMaterial(def.get()));
-  check(bool(m), "failed to compile layout fixture");
-
-  auto target = make_handle(volume ? core.getVolumePtxTargetCode(m.get(), tx.get())
-                                   : core.getSurfacePtxTargetCode(m.get(), tx.get()));
-  check(bool(target), "missing target");
-
   // Creating and dropping a source descriptor must give back its SDK layout
   // reference. Compare to the same getter without a descriptor, not an
   // assumption about how many references the SDK itself holds.
@@ -105,6 +84,96 @@ export material main(uniform color tint=color(0.2)) = material(
       remaining);
   check(remaining == baseline,
       "source descriptor leaked an SDK layout reference");
+}
+
+void testSurfaceLayoutLifetime()
+{
+  Core core;
+  const std::string code = R"mdl(mdl 1.6; import ::df::*;
+export material main(uniform color tint=color(0.2)) = material(
+    surface: material_surface(scattering: df::diffuse_reflection_bsdf(tint)));
+)mdl";
+  auto tx = make_handle(core.createTransaction());
+  auto abort = nonstd::make_scope_exit([&] { tx->abort(); });
+  auto module = make_handle(core.loadModuleFromString(
+      visrtx::libmdl::makeInlineModuleName(code), code, tx.get()));
+  check(bool(module), "failed to load layout fixture");
+  auto def =
+      make_handle(core.getFunctionDefinition(module.get(), "main", tx.get()));
+  auto m = make_handle(core.getCompiledMaterial(def.get()));
+  check(bool(m), "failed to compile layout fixture");
+
+  auto target = make_handle(core.getSurfacePtxTargetCode(m.get(), tx.get()));
+  check(bool(target), "missing surface target");
+
+  checkLayoutLifetime(core, m, target);
+}
+
+class ErrorCounter : public mi::base::Interface_implement<mi::base::ILogger>
+{
+ public:
+  std::atomic<unsigned> errors{0};
+  void message(
+      mi::base::Message_severity severity, const char *, const char *) override
+  {
+    if (severity <= mi::base::MESSAGE_SEVERITY_ERROR)
+      ++errors;
+  }
+  void message(mi::base::Message_severity severity,
+      const char *category,
+      const mi::base::Message_details &,
+      const char *text) override
+  {
+    message(severity, category, text);
+  }
+};
+
+void testOptionalTargetFailure()
+{
+  using visrtx::libmdl::VolumePhase;
+  auto log = make_handle(new ErrorCounter);
+  Core core(log.get());
+  const std::string code = R"mdl(mdl 1.10;
+export material main(uniform float sigma=0.2) = material(volume: material_volume(
+    scattering_coefficient: color(sigma), scattering: vdf()));
+// A valid SDK material model, but with no VisRTX coefficient paths.
+export declarative struct NoVolume in material_category { color albedo = color(1); };
+export NoVolume no_coefficients() = NoVolume();
+)mdl";
+  auto tx = make_handle(core.createTransaction());
+  auto abort = nonstd::make_scope_exit([&] { tx->abort(); });
+  auto module = make_handle(core.loadModuleFromString(
+      visrtx::libmdl::makeInlineModuleName(code), code, tx.get()));
+  check(bool(module), "failed to load optional-target fixture");
+  auto def =
+      make_handle(core.getFunctionDefinition(module.get(), "main", tx.get()));
+  auto m = make_handle(core.getCompiledMaterial(def.get()));
+  check(bool(m), "failed to compile optional-target fixture");
+
+  // Simulate just the root selection. No SDK double: requesting the absent
+  // directional_bias path from this material really fails add_material().
+  auto phase = VolumePhase::DirectionalBias;
+  const auto errors = log->errors.load();
+  auto target =
+      make_handle(core.getVolumePtxTargetCode(m.get(), tx.get(), phase));
+  check(target && phase == VolumePhase::Isotropic
+          && target->get_callable_function_count() == 4,
+      "did not recover optional SDK target failure with a base bundle");
+  check(
+      log->errors.load() == errors, "recovered SDK error propagated to client");
+
+  checkLayoutLifetime(core, m, target);
+
+  def = make_handle(
+      core.getFunctionDefinition(module.get(), "no_coefficients", tx.get()));
+  check(def && def->is_material(), "missing no-coefficients material");
+  m = make_handle(core.getCompiledMaterial(def.get()));
+  check(bool(m), "failed to compile no-coefficients control");
+  phase = VolumePhase::DirectionalBias;
+  const auto beforeFailure = log->errors.load();
+  target = make_handle(core.getVolumePtxTargetCode(m.get(), tx.get(), phase));
+  check(!target && log->errors.load() > beforeFailure,
+      "missing mandatory coefficients must fail and report SDK errors");
 }
 
 void testSnapshot(MaterialRegistry &registry, TaskExecutor &coordinator)
@@ -578,8 +647,8 @@ int main()
     fs::remove_all(root, ignored);
   });
   try {
-    testLayoutLifetime(false);
-    testLayoutLifetime(true);
+    testSurfaceLayoutLifetime();
+    testOptionalTargetFailure();
     Core core;
     MaterialRegistry registry(&core);
     TaskExecutor coordinator(4);

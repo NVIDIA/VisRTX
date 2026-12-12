@@ -45,6 +45,12 @@ namespace detail {
 struct SharedNeuray;
 } // namespace detail
 
+enum class VolumePhase
+{
+  Isotropic,
+  DirectionalBias
+};
+
 class Core
 {
  public:
@@ -145,9 +151,12 @@ class Core
   const mi::neuraylib::ITarget_code *getSurfacePtxTargetCode(
       const mi::neuraylib::ICompiled_material *compiledMaterial,
       mi::neuraylib::ITransaction *transaction);
+  // On success phase identifies the actual callable layout, which may be
+  // isotropic if only the optional directional target failed.
   const mi::neuraylib::ITarget_code *getVolumePtxTargetCode(
       const mi::neuraylib::ICompiled_material *compiledMaterial,
-      mi::neuraylib::ITransaction *transaction);
+      mi::neuraylib::ITransaction *transaction,
+      VolumePhase &phase);
 
   std::string resolveResource(std::string_view resourceId,
       std::string_view ownerName = {},
@@ -158,7 +167,8 @@ class Core
   enum class TargetRole
   {
     Surface,
-    Volume
+    Volume,
+    VolumeDirectionalBias
   };
   const mi::neuraylib::ITarget_code *compileTarget(
       const mi::neuraylib::ICompiled_material *compiledMaterial,

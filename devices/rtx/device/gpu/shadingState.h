@@ -318,6 +318,12 @@ struct NvdbRectilinearSamplerState
   SpatialFieldFilter filter;
 };
 
+struct MdlVolumeSegmentSample
+{
+  glm::dvec3 emission{0.}; // integral along the whole flight
+  float directionalBias{0.f}; // local to the accepted collision
+};
+
 struct VolumeSamplingState
 {
   VISRTX_DEVICE VolumeSamplingState() {};

@@ -19,22 +19,26 @@ VISRTX_CALLABLE Expression mdlVolumeAbsorption;
 VISRTX_CALLABLE Expression mdlVolumeScattering;
 VISRTX_CALLABLE Expression mdlVolumeEmission;
 
+#ifdef VISRTX_MDL_VOLUME_DIRECTIONAL_BIAS
+using ScalarExpression = mi::neuraylib::Material_function<float>::Type;
+VISRTX_CALLABLE ScalarExpression mdlVolumeDirectionalBias;
+#endif
+
 // This state is a medium sample, never a synthetic SurfaceHit. In particular,
 // no geometry.normal evaluation or surface attribute/tangent setup runs here.
-static VISRTX_DEVICE bool volumeCoefficients(const FrameGPUData *fd,
+template <typename Fn>
+static VISRTX_DEVICE auto withVolumeState(const FrameGPUData *fd,
     const VolumeHit *hit,
-    const vec3 *position,
+    const vec3 &position,
     float scalar,
-    vec3 *absorption,
-    vec3 *scattering,
-    vec3 *emission)
+    Fn evaluate)
 {
   MDLShadingState state{};
   const auto &md =
       fd->registry.materials[hit->volume->data.mdl.material].materialData.mdl;
   // The field is sampled in object space; MDL shades in world space.
   state.state.position =
-      bit_cast<float3>(xfmPoint(hit->instance->objectToWorld, *position));
+      bit_cast<float3>(xfmPoint(hit->instance->objectToWorld, position));
   state.state.normal = make_float3(0.f, 0.f, 0.f);
   state.state.geom_normal = make_float3(0.f, 0.f, 0.f);
   state.state.animation_time = fd->mdlAnimationTime;
@@ -49,22 +53,14 @@ static VISRTX_DEVICE bool volumeCoefficients(const FrameGPUData *fd,
   const MDLSceneDataFloat binding{hit->volume->data.mdl.fieldNameId, scalar};
   state.textureHandler.sceneDataFloat = binding.id == ~0u ? nullptr : &binding;
   const MDLVolumeSceneData sceneData{hit->volume->data.mdl.auxiliaryFields,
-      hit->volume->data.mdl.numAuxiliaryFields, *position};
+      hit->volume->data.mdl.numAuxiliaryFields, position};
   state.textureHandler.volumeSceneData = sceneData.count ? &sceneData : nullptr;
   state.textureHandler.samplers = md.volumeSamplers;
   state.textureHandler.numSamplers = md.numVolumeSamplers;
   state.resData = {nullptr, &state.textureHandler};
   state.argBlock = md.volumeArgBlock;
   mdlVolumeInit(&state.state, &state.resData, state.argBlock);
-  *absorption =
-      mdlVolumeAbsorption(&state.state, &state.resData, state.argBlock);
-  *scattering =
-      mdlVolumeScattering(&state.state, &state.resData, state.argBlock);
-  if (emission) {
-    *emission = mdlVolumeEmission(&state.state, &state.resData, state.argBlock);
-    return validMdlVolumeEmission(*emission);
-  }
-  return true;
+  return evaluate(state);
 }
 
 struct MdlMedium
@@ -101,25 +97,33 @@ struct MdlMedium
   VISRTX_DEVICE bool classify(const vec3 &position,
       float scalar,
       Sample &out,
-      float *anisotropy = nullptr,
+      float *bias = nullptr,
       vec3 *emission = nullptr) const
   {
-    if (anisotropy)
-      *anisotropy = 0.f;
-    vec3 absorption, scattering;
     return isfinite(scalar)
-        && volumeCoefficients(ss.frameData,
-            &hit,
-            &position,
-            scalar,
-            &absorption,
-            &scattering,
-            emission)
-        && makeMdlVolumeProperties(absorption,
-            scattering,
-            hit.volume->data.mdl.extinctionMajorant,
-            out.extinction,
-            out.albedo);
+        && withVolumeState(
+            ss.frameData, &hit, position, scalar, [&](auto &state) {
+              const vec3 absorption = mdlVolumeAbsorption(
+                  &state.state, &state.resData, state.argBlock);
+              const vec3 scattering = mdlVolumeScattering(
+                  &state.state, &state.resData, state.argBlock);
+              if (emission) {
+                *emission = mdlVolumeEmission(
+                    &state.state, &state.resData, state.argBlock);
+                if (!validMdlVolumeEmission(*emission))
+                  return false;
+              }
+#ifdef VISRTX_MDL_VOLUME_DIRECTIONAL_BIAS
+              if (bias)
+                *bias = mdlVolumeDirectionalBias(
+                    &state.state, &state.resData, state.argBlock);
+#endif
+              return makeMdlVolumeProperties(absorption,
+                  scattering,
+                  hit.volume->data.mdl.extinctionMajorant,
+                  out.extinction,
+                  out.albedo);
+            });
   }
 };
 
@@ -164,9 +168,9 @@ VISRTX_CALLABLE float __direct_callable__volumeSampleDistance(ScreenSample *ss,
     vec3 *albedo,
     bool *didScatter,
     vec3 *normal,
-    glm::dvec3 *segmentEmission)
+    MdlVolumeSegmentSample *segment)
 {
-  *segmentEmission = glm::dvec3(0.);
+  *segment = {};
   *albedo = vec3(0.f);
   *didScatter = false;
   if (normal)
@@ -175,6 +179,12 @@ VISRTX_CALLABLE float __direct_callable__volumeSampleDistance(ScreenSample *ss,
   MdlMedium medium{*ss, *hit};
   withFieldSampler(*ss->frameData, *hit, [&](auto &state, const auto &field) {
     float length;
+#ifdef VISRTX_MDL_VOLUME_DIRECTIONAL_BIAS
+    detail::VolumeCollisionPoint collision;
+    auto *accepted = &collision;
+#else
+    detail::VolumeCollisionPoint *accepted = nullptr;
+#endif
     // Unlike TF, MDL requires a finite bound field value at every probe.
     distance =
         detail::woodcockSampleDistance</*SkipMissingFieldSamples=*/false>(*ss,
@@ -185,7 +195,19 @@ VISRTX_CALLABLE float __direct_callable__volumeSampleDistance(ScreenSample *ss,
             *didScatter,
             normal,
             medium,
-            &length);
+            &length,
+            accepted);
+#ifdef VISRTX_MDL_VOLUME_DIRECTIONAL_BIAS
+    if (*didScatter)
+      segment->directionalBias = withVolumeState(ss->frameData,
+          hit,
+          collision.position,
+          collision.scalar,
+          [](auto &state) {
+            return mdlVolumeDirectionalBias(
+                &state.state, &state.resData, state.argBlock);
+          });
+#endif
     const Ray &ray = hit->localRay;
     // Ray parameters are world distances even though the position for field
     // lookup is local. Survival up to this point already accounts for T.
@@ -195,7 +217,7 @@ VISRTX_CALLABLE float __direct_callable__volumeSampleDistance(ScreenSample *ss,
       MdlMedium::Sample sample;
       vec3 j;
       if (medium.classify(p, sampleValue(state, field, p), sample, nullptr, &j))
-        *segmentEmission = double(length) * glm::dvec3(j);
+        segment->emission = double(length) * glm::dvec3(j);
       else {
         *didScatter = false;
         distance = ray.t.upper;

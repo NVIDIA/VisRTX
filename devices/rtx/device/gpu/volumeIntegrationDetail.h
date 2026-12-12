@@ -324,6 +324,12 @@ inline constexpr bool usesNvdbTraversal = false;
 template <typename Base, bool Fast>
 inline constexpr bool usesNvdbTraversal<NvdbMedium<Base, Fast>> = true;
 
+struct VolumeCollisionPoint
+{
+  vec3 position; // local field coordinates, before absolute depth rounding
+  float scalar;
+};
+
 VISRTX_DEVICE float sampleOpticalFlight(PCGState &rng)
 {
   // U <= 1 - 2^-24. Fast-math logf can undershoot the mathematical
@@ -387,7 +393,8 @@ VISRTX_DEVICE float woodcockSampleDistance(ScreenSample &ss,
     bool &didScatter,
     vec3 *normal,
     Medium &medium,
-    float *flightLength = nullptr)
+    float *flightLength = nullptr,
+    VolumeCollisionPoint *accepted = nullptr)
 {
   albedo = vec3(0.f);
   didScatter = false;
@@ -457,6 +464,8 @@ VISRTX_DEVICE float woodcockSampleDistance(ScreenSample &ss,
         if (σ_r_p * invSigmaResidual > pcg_uniform(&ss.rs)) {
           albedo = co.albedo;
           didScatter = true;
+          if (accepted)
+            *accepted = {p, s};
           scatterPos = p;
           scatterT = trav.tEntry + t;
           if (flightLength)
@@ -478,6 +487,8 @@ VISRTX_DEVICE float woodcockSampleDistance(ScreenSample &ss,
           return stopSegment();
         albedo = co.albedo;
         didScatter = true;
+        if (accepted)
+          *accepted = {p, s};
         scatterPos = p;
         scatterT = trav.tEntry + t_control;
         if (flightLength)
