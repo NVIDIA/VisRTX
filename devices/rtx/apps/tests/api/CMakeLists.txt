@@ -44,6 +44,7 @@ if (VISRTX_ENABLE_MDL_SUPPORT)
   target_link_libraries(BenchmarkMdlVolumeFirstUse PRIVATE anari_library_visrtx anari::anari_static)
   make_test(TestMdlSceneData)
   make_test(TestMdlVolumeParity)
+  make_test(TestMdlVolumeEmission)
   make_test(TestMdlVolumeSingleScatter)
   make_test(TestMdlVolumeContract)
   make_test(TestMdlSpatialFieldSampler)
@@ -57,8 +58,10 @@ if (VISRTX_ENABLE_MDL_SUPPORT)
     VISRTX_VOLUME_EXAMPLE_PATH="${CMAKE_CURRENT_LIST_DIR}/../../../shaders/visrtx/volume_transfer_function.mdl")
   make_test(TestMdlVolumeState)
   make_test(TestMdlVolumeUpdates)
-  set_tests_properties(TestMdlVolumeParity TestMdlVolumeSingleScatter TestMdlVolumeContract
-    TestMdlVolumeFields TestMdlVolumeState TestMdlVolumeUpdates
+  make_test(TestMdlVolumeResources)
+  set_tests_properties(TestMdlVolumeParity TestMdlVolumeEmission TestMdlVolumeSingleScatter
+    TestMdlVolumeContract TestMdlVolumeFields TestMdlVolumeState
+    TestMdlVolumeUpdates TestMdlVolumeResources
     PROPERTIES TIMEOUT 300)
 endif()
 make_test(TestQuadLightShaping)

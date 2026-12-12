@@ -415,7 +415,7 @@ MaterialRegistry::VolumeProduct MaterialRegistry::compileVolume(
   // Unsupported volume dependencies must not reject surface-only materials.
   std::string volumeError;
   // Phase functions are ignored: the renderer uses isotropic scattering.
-  // Constants can be diagnosed even when M=0 skips all runtime evaluations.
+  // Diagnose invalid constants even before a radiance ray visits the volume.
   // Parameters and varying expressions still use the compiled scalar/color
   // evaluators, so subsequent edits cannot bypass validation.
   auto constantValue = [&](const char *path) {
@@ -443,8 +443,8 @@ MaterialRegistry::VolumeProduct MaterialRegistry::compileVolume(
     if (color)
       for (mi::Size c = 0; c < 3; ++c) {
         auto channel = make_handle(color->get_value(c));
-        if (!std::isfinite(channel->get_value()) || channel->get_value() != 0.f)
-          volumeError = "nonzero or nonfinite volume emission";
+        if (!std::isfinite(channel->get_value()) || channel->get_value() < 0.f)
+          volumeError = "negative or nonfinite volume emission";
       }
   }
   if (!volumeError.empty())

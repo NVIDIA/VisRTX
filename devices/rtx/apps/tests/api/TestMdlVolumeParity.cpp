@@ -66,6 +66,11 @@ void qualityScatterResponse(Scene &s)
 void shadowCases()
 {
   Scene s;
+  anari::setParameter(s.d, s.material, "source", R"mdl(mdl 1.10;
+export material main(uniform color absorption=color(0), uniform color scattering=color(0))
+ = material(volume:material_volume(absorption_coefficient:absorption,
+    scattering_coefficient:scattering, emission_intensity:color(2,1,3)));)mdl");
+  anari::commitParameters(s.d, s.material);
   anari::setParameter(s.d, s.field, "origin", V3{1, -1, 1});
   anari::setParameter(s.d, s.field, "spacing", V3{2, 2, 2.f / 256});
   anari::commitParameters(s.d, s.field);

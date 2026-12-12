@@ -182,8 +182,8 @@ intended propagation modes; no MDL-specific World or Renderer gate is added.
 
 The application must provide a conservative majorant. Local guards stop a
 segment on an observed violation; they do not prove conservativeness or report
-GPU errors to the host. A zero majorant skips evaluation under the application's
-vacuum guarantee.
+GPU errors to the host. A zero majorant guarantees zero extinction. It can skip
+free-flight and shadow work, but not source evaluation on a radiance ray.
 
 ## Filtered lookups at an explicit position
 
@@ -213,7 +213,7 @@ shader reads fields away from that point.
 
 MDL evaluates RGB absorption and scattering coefficients. Each must be finite
 and nonnegative; their sum must be achromatic. For scalar total extinction
-`sigma_t`, RGB albedo is `sigma_s / sigma_t`; zero extinction is vacuum. A relative
+`sigma_t`, RGB albedo is `sigma_s / sigma_t`; zero extinction means no collisions. A relative
 spread of at most `4*FLT_EPSILON` times the largest channel total is accepted as
 FP32 authoring roundoff. The largest channel total supplies scalar extinction;
 there is no absolute tolerance at tiny densities and no grayscale averaging of
@@ -226,9 +226,16 @@ majorant equal to `extinction_scale` works even at saturation.
 
 MDL volumes use isotropic scattering. The authored absorption and scattering
 coefficients are evaluated; the VDF, including directional bias, is ignored.
-Nonzero or nonfinite `volume.emission_intensity` remains unsupported: constants
-are diagnosed when possible and varying expressions are checked at each sample.
-Surface emission is independent.
+The SDK color slot `volume.emission_intensity` (`SLOT_VOLUME_EMISSION_INTENSITY`,
+authored as `material_volume(emission_intensity: ...)`) is interpreted by
+VisRTX as a finite nonnegative RGB source `j`: radiance added **per unit world
+length**, independent of absorption and scattering. It is not a color multiplied
+by `sigma_a`, albedo, or extinction. Surface emission is independent. One scene
+unit is one meter in MDL state, so a per-meter coefficient or source is used
+unchanged. If the application's world units represent another scale, multiply
+per-meter `sigma_a`, `sigma_s`, the majorant, and `j` by meters per world unit
+before passing them to VisRTX. Instance scale changes the traveled world length,
+not these coefficients.
 
 ## Propagation and callable boundary
 
@@ -240,8 +247,12 @@ A Material may provide both roles without coupling their strides or resource tab
 Three material-specific SBT roles each own the complete segment loop:
 
 - `SampleDistance`: quality free-flight sampling, returning RGB albedo and scalar
-  extinction at an accepted collision. Existing quality lighting and isotropic
-  multiple-scattering continuation consume this result.
+  extinction at an accepted collision, plus separate segment radiance. On a
+  clipped segment let `D` be the world distance from entry to the first real
+  collision or exit. One uniform point along that flight contributes `D*j`;
+  survival already accounts for transmittance. The renderer adds this term
+  times incoming throughput before handling a collision, next interval or
+  surface, including on reflected and scattered rays.
 - `RatioTrackTransmittance`: quality shadow tracking.
 - `RayMarchVolume`: interactive/default extinction and single-scattering preview, plus
   opacity-only marching for their shadow rays.
@@ -257,8 +268,10 @@ hooks may still require their existing nested callables.
 
 Interactive/default use the same single-scattering estimator as `principled`: a
 physical light illuminates a sample in the medium, accounting for both surface
-visibility and volume transmittance. Without scene lights, these volumes only
-attenuate the background. Scattering albedo contributes to the albedo AOV, not
+visibility and volume transmittance. Each clipped camera bin of world length `h`
+adds `T*j*(-expm1(-sigma_t*h))/sigma_t` (limit `T*j*h` at zero extinction).
+Emission does not create first-hit metadata or alpha coverage; shadows
+evaluate extinction only. Scattering albedo contributes to the albedo AOV, not
 to emitted radiance. Renderer primary/shadow sampling rates and the transformed
 ray length determine the lattice spacing. A field gradient, when available,
 supplies first-hit normals.

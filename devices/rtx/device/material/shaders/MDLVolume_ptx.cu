@@ -26,7 +26,8 @@ static VISRTX_DEVICE bool volumeCoefficients(const FrameGPUData *fd,
     const vec3 *position,
     float scalar,
     vec3 *absorption,
-    vec3 *scattering)
+    vec3 *scattering,
+    vec3 *emission)
 {
   MDLShadingState state{};
   const auto &md =
@@ -59,11 +60,10 @@ static VISRTX_DEVICE bool volumeCoefficients(const FrameGPUData *fd,
       mdlVolumeAbsorption(&state.state, &state.resData, state.argBlock);
   *scattering =
       mdlVolumeScattering(&state.state, &state.resData, state.argBlock);
-  const vec3 emission =
-      mdlVolumeEmission(&state.state, &state.resData, state.argBlock);
-  for (int c = 0; c < 3; ++c)
-    if (!isfinite(emission[c]) || emission[c] != 0.f)
-      return false;
+  if (emission) {
+    *emission = mdlVolumeEmission(&state.state, &state.resData, state.argBlock);
+    return validMdlVolumeEmission(*emission);
+  }
   return true;
 }
 
@@ -79,7 +79,8 @@ struct MdlMedium
   const VolumeHit &hit;
   VISRTX_DEVICE GridTraversal segments(const Ray &ray) const
   {
-    return GridTraversal(ray, ivec3(1), hit.volume->bounds, /*alreadyClipped=*/true);
+    return GridTraversal(
+        ray, ivec3(1), hit.volume->bounds, /*alreadyClipped=*/true);
   }
   VISRTX_DEVICE vec2 extinctionBounds(size_t) const
   {
@@ -89,21 +90,6 @@ struct MdlMedium
   {
     return hit.volume->data.mdl.extinctionMajorant == 0.f;
   }
-  VISRTX_DEVICE bool classify(
-      const vec3 &position, float scalar, Sample &out, float *anisotropy = nullptr) const
-  {
-    if (anisotropy)
-      *anisotropy = 0.f;
-    vec3 absorption, scattering;
-    return isfinite(scalar)
-        && volumeCoefficients(
-            ss.frameData, &hit, &position, scalar, &absorption, &scattering)
-        && makeMdlVolumeProperties(absorption,
-            scattering,
-            hit.volume->data.mdl.extinctionMajorant,
-            out.extinction,
-            out.albedo);
-  }
   VISRTX_DEVICE float stepOpacity(const Sample &sample, float dt) const
   {
     return -expm1f(-marchOpticalDepth(sample, dt));
@@ -111,6 +97,29 @@ struct MdlMedium
   VISRTX_DEVICE float marchOpticalDepth(const Sample &sample, float dt) const
   {
     return sample.extinction * dt;
+  }
+  VISRTX_DEVICE bool classify(const vec3 &position,
+      float scalar,
+      Sample &out,
+      float *anisotropy = nullptr,
+      vec3 *emission = nullptr) const
+  {
+    if (anisotropy)
+      *anisotropy = 0.f;
+    vec3 absorption, scattering;
+    return isfinite(scalar)
+        && volumeCoefficients(ss.frameData,
+            &hit,
+            &position,
+            scalar,
+            &absorption,
+            &scattering,
+            emission)
+        && makeMdlVolumeProperties(absorption,
+            scattering,
+            hit.volume->data.mdl.extinctionMajorant,
+            out.extinction,
+            out.albedo);
   }
 };
 
@@ -152,23 +161,46 @@ VISRTX_DEVICE void withFieldSampler(
 
 VISRTX_CALLABLE float __direct_callable__volumeSampleDistance(ScreenSample *ss,
     const VolumeHit *hit,
-    VolumeSegmentSample *segment,
-    vec3 *normal)
+    vec3 *albedo,
+    bool *didScatter,
+    vec3 *normal,
+    glm::dvec3 *segmentEmission)
 {
-  *segment = {};
+  *segmentEmission = glm::dvec3(0.);
+  *albedo = vec3(0.f);
+  *didScatter = false;
   if (normal)
     *normal = vec3(0.f);
   float distance = hit->localRay.t.upper;
   MdlMedium medium{*ss, *hit};
   withFieldSampler(*ss->frameData, *hit, [&](auto &state, const auto &field) {
-    distance = detail::woodcockSampleDistance</*SkipMissingFieldSamples=*/false>(*ss,
-        *hit,
-        state,
-        field,
-        segment->albedo,
-        segment->didScatter,
-        normal,
-        medium);
+    float length;
+    // Unlike TF, MDL requires a finite bound field value at every probe.
+    distance =
+        detail::woodcockSampleDistance</*SkipMissingFieldSamples=*/false>(*ss,
+            *hit,
+            state,
+            field,
+            *albedo,
+            *didScatter,
+            normal,
+            medium,
+            &length);
+    const Ray &ray = hit->localRay;
+    // Ray parameters are world distances even though the position for field
+    // lookup is local. Survival up to this point already accounts for T.
+    if (length > 0.f) {
+      const vec3 entry = ray.org + ray.dir * ray.t.lower;
+      const vec3 p = entry + ray.dir * (length * pcg_uniform(&ss->rs));
+      MdlMedium::Sample sample;
+      vec3 j;
+      if (medium.classify(p, sampleValue(state, field, p), sample, nullptr, &j))
+        *segmentEmission = double(length) * glm::dvec3(j);
+      else {
+        *didScatter = false;
+        distance = ray.t.upper;
+      }
+    }
   });
   return distance;
 }
@@ -188,11 +220,11 @@ VISRTX_CALLABLE float __direct_callable__volumeRayMarch(ScreenSample *ss,
   float depth = FLT_MAX;
   if (march->normal)
     *march->normal = vec3(0.f);
-  if (hit->volume->data.mdl.extinctionMajorant == 0.f)
+  if (!march->emission && hit->volume->data.mdl.extinctionMajorant == 0.f)
     return depth;
   MdlMedium medium{*ss, *hit};
   withFieldSampler(*ss->frameData, *hit, [&](auto &state, const auto &field) {
-    depth = detail::latticeRayMarchVolume</*SkipMissingFieldSamples=*/false>(
+    depth = detail::latticeRayMarchVolume<true>(
         *ss, *hit, state, field, *march, medium);
   });
   return depth;
