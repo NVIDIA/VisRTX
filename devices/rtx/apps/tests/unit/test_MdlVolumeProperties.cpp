@@ -5,6 +5,7 @@
 #include <limits>
 #include <stdexcept>
 #include "gpu/mdlVolumeProperties.h"
+#include "gpu/volumeLightMeasure.h"
 using namespace visrtx;
 void require(bool ok, const char *why)
 {
@@ -21,6 +22,36 @@ int main()
              std::numeric_limits<float>::infinity()})
       require(!validMdlVolumeEmission(vec3(0.f, bad, 1.f)),
           "invalid source channel");
+    glm::mat4 xfm(1.f);
+    xfm[0][0] = -2;
+    xfm[1][0] = 7;
+    xfm[1][1] = 3;
+    xfm[2][2] = .5f;
+    require(volumeLightMeasure(xfm, vec3(-1), vec3(1)) == 24.,
+        "reflected, sheared affine world volume");
+    xfm[0][0] = 0;
+    require(volumeLightMeasure(xfm, vec3(-1), vec3(1)) == 0.,
+        "singular not a candidate");
+    require(volumeConnectionScale(2, 24., 4.) == 12.,
+        "world volume mixture over distance squared");
+    require(volumeConnectionScale(1, 1e-50, 1e-50) == 1.,
+        "no near radius clamp or float underflow");
+    require(volumeConnectionScale(1, 1., 0.) == 0., "coincident endpoints");
+    const auto nearPoint =
+        volumeConnectionGeometry(vec3(0.f), vec3(1e-25f, 0, 0));
+    require(nearPoint.squared > 0. && nearPoint.squared < 2e-50
+            && nearPoint.direction == vec3(1, 0, 0),
+        "nearby finite connection survives r squared float underflow");
+    require(volumeConnectionGeometry(vec3(1.f), vec3(1.f)).squared == 0.,
+        "coincident geometry has no direction");
+    glm::mat3x4 inverse(1.f);
+    inverse[0][0] = -.25f;
+    require(!outsideVolumeBox(inverse, vec3(0), vec3(1), vec3(-4, 0, 1)),
+        "closed reflected box grazing corner");
+    require(
+        outsideVolumeBox(
+            inverse, vec3(0), vec3(1), vec3(std::nextafter(-4.f, -5.f), 0, 1)),
+        "one ulp outside box retains direct support");
     float t;
     vec3 color;
     auto convert = [&](vec3 a, vec3 s, float m) {

@@ -52,12 +52,13 @@ enum class SurfaceShaderEntryPoints
   Count
 };
 
-// Whole-segment operations, not individual generated MDL expressions.
+// Three segment operations and an MDL-only point-source evaluator.
 enum class VolumeShaderEntryPoints
 {
   SampleDistance,
   RatioTrackTransmittance,
   RayMarchVolume,
+  PointEmission,
   Count
 };
 

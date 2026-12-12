@@ -66,11 +66,18 @@ class MaterialRegistry
  public:
   using Uuid = libmdl::Uuid;
 
+  struct VolumeEmissionInfo
+  {
+    bool constantZero{false};
+    std::string argument; // direct color or scalar splat, otherwise unknown
+  };
+
   struct VolumeBinding
   {
     std::optional<libmdl::ArgumentBlockDescriptor> arguments;
     std::string error;
     libmdl::SceneDataDescriptor strings;
+    VolumeEmissionInfo emission;
   };
 
   struct AcquiredMaterial
@@ -79,6 +86,7 @@ class MaterialRegistry
     libmdl::ArgumentBlockDescriptor arguments;
     libmdl::SceneDataDescriptor sceneData;
     std::string sourceKey, moduleDbName, materialName;
+    bool diffuseReflectionOnly{false};
   };
 
   MaterialRegistry(libmdl::Core *core);
@@ -201,6 +209,7 @@ class MaterialRegistry
     std::optional<libmdl::ArgumentBlockDescriptor> arguments;
     std::string error;
     libmdl::SceneDataDescriptor strings;
+    VolumeEmissionInfo emission;
   };
   // Only body resource IDs are baked into shared PTX. Captured defaults and
   // their argument bytes belong to each source, not the class slot.
@@ -221,6 +230,7 @@ class MaterialRegistry
     libmdl::EmissionIR emission;
     libmdl::ArgumentBlockDescriptor argBlockDescriptor;
     libmdl::SceneDataDescriptor sceneData;
+    bool diffuseReflectionOnly;
   };
 
   // Return a previously compiled material, bumping its refcount. Empty on a

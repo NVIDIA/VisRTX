@@ -389,6 +389,53 @@ IFunction_definition::Semantics rootSemantic(
   return callSemantic(
       tx, resolved(m, make_handle(m->lookup_sub_expression(path))));
 }
+// A proof about the *whole* expression, never a point probe or an argument
+// found somewhere inside a mix. All other graphs retain positive support.
+MaterialRegistry::VolumeEmissionInfo inspectVolumeSource(
+    const ICompiled_material *m, ITransaction *tx, std::string &error)
+{
+  MaterialRegistry::VolumeEmissionInfo result;
+  auto e = resolved(
+      m, make_handle(m->lookup_sub_expression("volume.emission_intensity")));
+  if (!e)
+    return result;
+  if (auto c = make_handle(e->get_interface<IExpression_constant>())) {
+    auto value = make_handle(c->get_value());
+    if (auto color = make_handle(value->get_interface<IValue_color>())) {
+      result.constantZero = true;
+      for (mi::Size i = 0; i < 3; ++i) {
+        const float v = make_handle(color->get_value(i))->get_value();
+        result.constantZero &= v == 0.f;
+        if (!std::isfinite(v) || v < 0.f)
+          error = "negative or nonfinite volume emission";
+      }
+    }
+    return result;
+  }
+  auto argIndex = [&](Expression expr) {
+    expr = resolved(m, std::move(expr));
+    if (expr && expr->get_kind() == IExpression::EK_PARAMETER)
+      return make_handle(expr->get_interface<IExpression_parameter>())
+          ->get_index();
+    return mi::Size(-1);
+  };
+  auto index = argIndex(e);
+  const auto semantic = callSemantic(tx, e);
+  if (semantic == IFunction_definition::DS_CONV_CONSTRUCTOR
+      || semantic == IFunction_definition::DS_ELEM_CONSTRUCTOR) {
+    auto call = make_handle(e->get_interface<IExpression_direct_call>());
+    auto args = make_handle(call->get_arguments());
+    if (args->get_size() == 1 || args->get_size() == 3) {
+      index = argIndex(make_handle(args->get_expression(mi::Size(0))));
+      for (mi::Size i = 1; i < args->get_size(); ++i)
+        if (argIndex(make_handle(args->get_expression(i))) != index)
+          return result;
+    }
+  }
+  if (index < m->get_parameter_count())
+    result.argument = m->get_parameter_name(index);
+  return result;
+}
 } // namespace
 
 MaterialRegistry::VolumeProduct MaterialRegistry::compileVolume(
@@ -444,27 +491,8 @@ MaterialRegistry::VolumeProduct MaterialRegistry::compileVolume(
   // A separate Target Code owns the volume init, Argument Block and indices.
   // Unsupported volume dependencies must not reject surface-only materials.
   std::string volumeError;
-  {
-    // Diagnose invalid constants before the first ray; parameter/varying
-    // values still go through validation at the MDL sample.
-    auto expression = resolved(compiledMaterial.get(),
-        make_handle(compiledMaterial->lookup_sub_expression("volume.emission_intensity")));
-    auto constant = expression
-        ? make_handle(
-              expression->get_interface<mi::neuraylib::IExpression_constant>())
-        : mi::base::Handle<const mi::neuraylib::IExpression_constant>();
-    auto value = constant ? make_handle(constant->get_value())
-                          : mi::base::Handle<const mi::neuraylib::IValue>();
-    auto color = value
-        ? make_handle(value->get_interface<mi::neuraylib::IValue_color>())
-        : mi::base::Handle<const mi::neuraylib::IValue_color>();
-    if (color)
-      for (mi::Size c = 0; c < 3; ++c) {
-        auto channel = make_handle(color->get_value(c));
-        if (!std::isfinite(channel->get_value()) || channel->get_value() < 0.f)
-          volumeError = "negative or nonfinite volume emission";
-      }
-  }
+  auto emission = inspectVolumeSource(
+      compiledMaterial.get(), transaction.get(), volumeError);
   if (!volumeError.empty())
     return {{}, {}, std::move(volumeError)};
   if (cached) {
@@ -483,7 +511,8 @@ MaterialRegistry::VolumeProduct MaterialRegistry::compileVolume(
         return {{}, {}, "cannot bind MDL volume class defaults"};
     }
     doCommit = true;
-    return {{}, std::move(arguments), {}, std::move(strings)};
+    return {
+        {}, std::move(arguments), {}, std::move(strings), std::move(emission)};
   }
 
   std::vector<char> volumePtx;
@@ -560,7 +589,8 @@ MaterialRegistry::VolumeProduct MaterialRegistry::compileVolume(
   return {std::move(volumePtx),
       std::move(volumeArguments),
       std::move(volumeError),
-      std::move(strings)};
+      std::move(strings),
+      std::move(emission)};
 }
 
 std::optional<MaterialRegistry::CompileProduct>
@@ -666,7 +696,11 @@ MaterialRegistry::compileMaterial(const std::string &moduleDbName,
       materialName,
       std::move(emission),
       std::move(argBlockDesc),
-      libmdl::SceneDataDescriptor(*targetCode)};
+      libmdl::SceneDataDescriptor(*targetCode),
+      rootSemantic(
+          compiledMaterial.get(), transaction.get(), "surface.scattering")
+          == mi::neuraylib::IFunction_definition::
+              DS_INTRINSIC_DF_DIFFUSE_REFLECTION_BSDF};
 }
 
 MaterialRegistry::AcquiredMaterial MaterialRegistry::insertCompiled(
@@ -708,7 +742,8 @@ MaterialRegistry::AcquiredMaterial MaterialRegistry::insertCompiled(
       slot.sceneData,
       fullMaterialName,
       std::move(product.moduleDbName),
-      std::move(product.materialName)};
+      std::move(product.materialName),
+      product.diffuseReflectionOnly};
   return source.material;
 }
 
@@ -733,7 +768,8 @@ const MaterialRegistry::VolumeBinding &MaterialRegistry::ensureVolume(
     }
     source.volume.emplace(VolumeBinding{std::move(product.arguments),
         std::move(product.error),
-        std::move(product.strings)});
+        std::move(product.strings),
+        std::move(product.emission)});
   }
   return *source.volume;
 }

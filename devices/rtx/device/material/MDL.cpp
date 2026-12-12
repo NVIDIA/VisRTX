@@ -330,6 +330,7 @@ void MDL::prepareVolume()
   m_volumeError = binding.error;
   if (!binding.arguments)
     return;
+  m_volumeEmission = std::move(binding.emission);
   m_volumeSceneData = std::move(binding.strings);
   m_volumeArgumentBlockInstance = mdl.coordinator.invokeSerial([&] {
     return mdl.materialRegistry.createArgumentBlock(*binding.arguments);
@@ -404,6 +405,19 @@ void MDL::syncVolumeParameters()
     std::memcpy(packed.data() + offset, &gpuId, sizeof(gpuId));
   }
   m_volumeArgBlockBuffer.upload(packed);
+}
+
+bool MDL::volumeMayEmit() const
+{
+  if (m_volumeEmission.constantZero)
+    return false;
+  if (!m_volumeEmission.argument.empty() && m_volumeArgumentBlockInstance) {
+    const auto c = m_volumeArgumentBlockInstance->getFloat3Value(
+        m_volumeEmission.argument);
+    if (c && (*c)[0] == 0.f && (*c)[1] == 0.f && (*c)[2] == 0.f)
+      return false;
+  }
+  return true;
 }
 
 uint32_t MDL::volumeFieldId(std::string_view name) const
@@ -589,6 +603,7 @@ void MDL::syncSource()
   m_uuid = acquired.uuid;
   m_argumentBlockInstance = coordinator.invokeSerial(
       [&] { return materialRegistry.createArgumentBlock(acquired.arguments); });
+  m_diffuseReflectionOnly = acquired.diffuseReflectionOnly;
   m_volumePending = !sourceFailed;
   m_volumeError =
       sourceFailed ? "invalid MDL material source" : "volume not prepared";
@@ -890,6 +905,8 @@ MaterialGPUData MDL::gpuData() const
       : mdlSurfaceCallableIndex(uint32_t(m_implementationIndex),
             SurfaceShaderEntryPoints::Initialize);
 
+  retval.matchedMdlDiffuse =
+      m_diffuseReflectionOnly && retval.callableBaseIndex != ~0u;
   retval.materialData.mdl.implementationIndex = m_implementationIndex
           == mdl::MaterialRegistry::INVALID_IMPLEMENTATION_INDEX
       ? ~0u

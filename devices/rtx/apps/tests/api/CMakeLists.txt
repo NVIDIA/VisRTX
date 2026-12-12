@@ -47,6 +47,17 @@ if (VISRTX_ENABLE_MDL_SUPPORT)
   make_test(TestMdlVolumeEmission)
   make_test(TestMdlVolumePhase)
   make_test(TestMdlVolumeSingleScatter)
+  make_test(TestMdlVolumeLight)
+  make_test(TestMdlVolumeLightDomain)
+  make_test(TestMdlVolumeLightPaths)
+  if(VISRTX_TEST_VOLUME_LIGHT_MODE STREQUAL "probes")
+    target_compile_definitions(TestMdlVolumeLight PRIVATE VISRTX_TRACE_VOLUME_CONNECTIONS)
+  endif()
+  if(VISRTX_USE_MDL_FOR_PHYSICALLY_BASED)
+    foreach(test TestMdlVolumeLight TestMdlVolumeLightDomain TestMdlVolumeLightPaths)
+      target_compile_definitions(${test} PRIVATE VISRTX_TEST_MDL_PBR)
+    endforeach()
+  endif()
   make_test(TestMdlVolumeContract)
   make_test(TestPhysicalVolumeEquivalence)
   target_include_directories(TestPhysicalVolumeEquivalence PRIVATE
@@ -70,9 +81,10 @@ if (VISRTX_ENABLE_MDL_SUPPORT)
   make_test(TestMdlVolumeState)
   make_test(TestMdlVolumeUpdates)
   make_test(TestMdlVolumeResources)
-  set_tests_properties(TestMdlVolumeParity TestMdlVolumeEmission TestMdlVolumePhase
-    TestMdlVolumeSingleScatter TestMdlVolumeContract TestPhysicalVolumeEquivalence
-    TestMdlVolumeFields TestMdlVolumeState TestMdlVolumeUpdates TestMdlVolumeResources
+  set_tests_properties(TestMdlVolumeParity TestMdlVolumeEmission TestMdlVolumeContract
+    TestMdlVolumePhase TestMdlVolumeSingleScatter TestMdlVolumeLight TestMdlVolumeLightDomain
+    TestMdlVolumeLightPaths TestMdlVolumeFields TestMdlVolumeState TestMdlVolumeUpdates
+    TestPhysicalVolumeEquivalence TestMdlVolumeResources
     PROPERTIES TIMEOUT 300)
 endif()
 make_test(TestQuadLightShaping)

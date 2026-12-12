@@ -200,12 +200,13 @@ export material main(uniform float bias=.5, uniform color j=color(0)) = material
     anari::release(s.d, o);
 }
 // With backlighting both transmissions multiply to exp(-2), even when
-// camera far hides the second slab: it still shadows the first.
-void disjointIntervals()
+// camera far hides the second slab: it still shadows the first. Each run
+// in the budget probe uses exactly one camera sample per pixel.
+void disjointIntervals(bool probe = false, bool sparse = false)
 {
   Scene s;
   s.mode("interactive");
-  constexpr int spp = 64;
+  const int spp = probe ? 1 : 64;
   anari::setParameter(s.d, s.renderer, "pixelSamples", spp);
   anari::unsetParameter(s.d, s.mdl, "value");
   anari::unsetParameter(s.d, s.mdl, "fieldName");
@@ -214,6 +215,15 @@ void disjointIntervals()
   anari::setParameter(s.d, second, "material", s.material);
   anari::setParameter(s.d, second, "extinctionMajorant", 1.f);
   setBox(s, second, 1, 4);
+  if (sparse) {
+    // The first interval is entirely vacuum. Only the middle quarter of
+    // the second can make a connection, even if the march missed it.
+    anari::setParameter(s.d, s.material, "source", R"mdl(mdl 1.10;
+import ::state::*;
+export material main() = material(volume:material_volume(
+ scattering_coefficient:color(state::position().z >= 4.25 && state::position().z < 4.5 ? 1.0 : 0.0)));)mdl");
+    anari::commitParameters(s.d, s.material);
+  }
   const anari::Volume volumes[] = {s.mdl, second};
   anari::setParameterArray1D(s.d, s.world, "volume", volumes, 2);
   auto light = anari::newObject<anari::Light>(s.d, "directional");
@@ -223,10 +233,15 @@ void disjointIntervals()
   for (float r : {.03125f, 2.f}) {
     rate(s, r);
     for (float far : {6.f, 3.5f, 2.5f, 2.f, 1.f}) {
+      if (sparse && far != 6.f)
+        continue;
       printf("interval case rate=%g far=%g\n", r, far);
       fflush(stdout);
       anari::setParameter(s.d, s.camera, "far", far);
       anari::commitParameters(s.d, s.camera);
+      const auto mean = s.renderImage()[0];
+      if (sparse)
+        continue; // trace checker tests budget and support, not the mean
       const float visibleLength =
           far > 5.f ? 2.f : std::clamp(far - 2.f, 0.f, 1.f);
       // The integrand is constant; its inverse position PDF no longer is.
@@ -234,7 +249,7 @@ void disjointIntervals()
       // standard errors over 16*16 independent pixel streams (zero in vacuum).
       const double target = visibleLength * std::exp(-2.);
       near("clipped disjoint slabs",
-          s.renderImage()[0],
+          mean,
           target,
           target * 1.3 / std::sqrt(256. * spp));
     }
@@ -381,9 +396,14 @@ export material main() = material(volume:material_volume(
   anari::release(s.d, light);
 }
 } // namespace
-int main()
+int main(int argc, char **argv)
 {
   try {
+    if (argc == 2 && (std::string(argv[1]) == "--intervals"
+                         || std::string(argv[1]) == "--sparse-intervals")) {
+      disjointIntervals(true, std::string(argv[1]) == "--sparse-intervals");
+      return 0;
+    }
     Scene s;
     slab(s);
     filteredEnvironment();

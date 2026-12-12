@@ -163,6 +163,28 @@ VISRTX_DEVICE void withFieldSampler(
     dispatchBuiltinFieldSampler(field, fn);
 }
 
+VISRTX_CALLABLE vec3 __direct_callable__volumePointEmission(
+    ScreenSample *ss, const VolumeHit *hit, const vec3 *p)
+{
+  const auto &fd = *ss->frameData;
+  const auto index = hit->volume->field;
+  if (index != -1) {
+    const auto &roi = fd.registry.fields[index].roi;
+    if (!glm::all(glm::greaterThanEqual(*p, roi.lower))
+        || !glm::all(glm::lessThanEqual(*p, roi.upper)))
+      return vec3(0.f);
+  }
+  MdlMedium medium{*ss, *hit};
+  vec3 result(0.f);
+  withFieldSampler(fd, *hit, [&](auto &state, const auto &field) {
+    vec3 j;
+    MdlMedium::Sample sample;
+    if (medium.classify(*p, sampleValue(state, field, *p), sample, nullptr, &j))
+      result = j;
+  });
+  return result;
+}
+
 VISRTX_CALLABLE float __direct_callable__volumeSampleDistance(ScreenSample *ss,
     const VolumeHit *hit,
     vec3 *albedo,
@@ -242,8 +264,13 @@ VISRTX_CALLABLE float __direct_callable__volumeRayMarch(ScreenSample *ss,
   float depth = FLT_MAX;
   if (march->normal)
     *march->normal = vec3(0.f);
-  if (!march->emission && hit->volume->data.mdl.extinctionMajorant == 0.f)
-    return depth;
+  if (hit->volume->data.mdl.extinctionMajorant == 0.f) {
+    if (!march->emission)
+      return depth;
+    // A transparent emitter needs its source integral but cannot scatter.
+    // Do not propose a connection point or classify it a second time.
+    march->scatter = nullptr;
+  }
   MdlMedium medium{*ss, *hit};
   withFieldSampler(*ss->frameData, *hit, [&](auto &state, const auto &field) {
     depth = detail::latticeRayMarchVolume<true>(

@@ -139,6 +139,8 @@ struct World : public Object
   HostDeviceArray<OptixInstance> m_optixVolumeInstances;
 
   HostDeviceArray<InstanceVolumeGPUData> m_instanceVolumeGPUData;
+  HostDeviceArray<VolumeEmitterGPUData> m_volumeEmitters;
+  bool m_hasTraversalOwnedVolumeSource{false};
 
   // Lights //
 

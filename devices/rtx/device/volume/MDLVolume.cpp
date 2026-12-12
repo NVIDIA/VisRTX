@@ -131,20 +131,29 @@ void MDLVolume::finalize()
   const auto *error = validationError();
   if (error)
     reportMessage(ANARI_SEVERITY_ERROR, "%s", error);
-  // Dependency finalization may change the domain or its validity
+  // Dependency finalization may change the domain or proposal membership
   // without a volume parameter commit. Resource/argument edits that change
   // neither need only the registry upload, not another acceleration build.
   const bool valid = !error;
   const box3 bounds = valid && m_field ? m_field->bounds() : m_extent;
+  const bool source =
+      valid && static_cast<const MDL *>(m_material.get())->volumeMayEmit();
   if (valid != m_publishedValid
       || (valid
           && (bounds.lower != m_publishedBounds.lower
               || bounds.upper != m_publishedBounds.upper)))
     deviceState()->objectUpdates.lastVolumeBLASChange = helium::newTimeStamp();
+  else if (source != m_publishedEmitter)
+    deviceState()->objectUpdates.lastTLASChange = helium::newTimeStamp();
   m_publishedBounds = bounds;
+  m_publishedEmitter = source;
   m_publishedValid = valid;
   publishAuxiliaryFields();
   upload();
+}
+bool MDLVolume::isVolumeEmitter() const
+{
+  return m_publishedEmitter;
 }
 bool MDLVolume::isValid() const
 {

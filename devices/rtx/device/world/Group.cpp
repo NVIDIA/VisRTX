@@ -175,6 +175,11 @@ bool Group::containsUserGeometry() const
   return !m_surfacesUser.empty();
 }
 
+const std::vector<Volume *> &Group::volumes() const
+{
+  return m_volumes;
+}
+
 bool Group::containsVolumes() const
 {
   return m_volumes.size() > 0;

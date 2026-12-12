@@ -242,6 +242,7 @@ int main()
 {
   try {
     hdrMirror("quality");
+    hdrMirror("interactive");
     run("interactive");
     run("quality");
     puts("MDL volume segment emission: pass");

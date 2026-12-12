@@ -59,6 +59,7 @@ struct MDL : public Material
   void finalize() override;
 
   void prepareVolume();
+  bool volumeMayEmit() const;
   const char *volumeError() const;
   uint32_t volumeFieldId(std::string_view name) const;
 
@@ -122,6 +123,8 @@ struct MDL : public Material
   DeviceBuffer m_argBlockBuffer;
   DeviceBuffer m_volumeArgBlockBuffer;
   std::optional<libmdl::ArgumentBlockInstance> m_volumeArgumentBlockInstance;
+  bool m_diffuseReflectionOnly{false};
+  mdl::MaterialRegistry::VolumeEmissionInfo m_volumeEmission;
   std::string m_volumeError;
   libmdl::SceneDataDescriptor m_volumeSceneData;
 

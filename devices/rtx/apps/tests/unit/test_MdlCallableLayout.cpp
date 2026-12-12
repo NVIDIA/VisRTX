@@ -38,7 +38,7 @@ void checkSparsePrograms()
     require(g.kind == OPTIX_PROGRAM_GROUP_KIND_CALLABLES && g.callables.moduleDC
             && g.callables.entryFunctionNameDC,
         "invalid callable descriptor in OptiX submission");
-  require(records.size() == 3 * 9 + 3 * 3);
+  require(records.size() == 3 * 9 + 3 * 4);
   auto checkBlock = [&](size_t begin, size_t end, OptixModule expected) {
     for (size_t i = begin; i < end; ++i)
       require(groups.at(records[i]).callables.moduleDC == expected,
@@ -47,8 +47,8 @@ void checkSparsePrograms()
   checkBlock(0, 9, matte); // released surface
   checkBlock(9, 18, s1);
   checkBlock(18, 27, s2);
-  checkBlock(27, 33, matte); // released and inactive volumes
-  checkBlock(33, 36, v); // activated volume
+  checkBlock(27, 35, matte); // released and inactive volumes
+  checkBlock(35, 39, v); // activated volume
   using Entry = SurfaceShaderEntryPoints;
   auto checkEntry = [&](Entry entry, const char *name) {
     const auto group = records.at(18 + size_t(entry));
@@ -65,8 +65,10 @@ void checkSparsePrograms()
   checkEntry(Entry::EvaluateNormal, "__direct_callable__evaluateNormal");
   checkEntry(Entry::EvalBsdf, "__direct_callable__evalBsdf");
   checkEntry(Entry::EvaluatePdf, "__direct_callable__evaluatePdf");
-  require(!std::strcmp(groups.at(records[35]).callables.entryFunctionNameDC,
+  require(!std::strcmp(groups.at(records[37]).callables.entryFunctionNameDC,
       "__direct_callable__volumeRayMarch"));
+  require(!std::strcmp(groups.at(records[38]).callables.entryFunctionNameDC,
+      "__direct_callable__volumePointEmission"));
 }
 int main()
 {
@@ -86,7 +88,7 @@ int main()
         require(s == fixed + slot * surface && s + surface <= base);
         require(v == base + slot * volume);
         require(mdlVolumeCallableIndex(
-                    base, slot, VolumeShaderEntryPoints::RayMarchVolume)
+                    base, slot, VolumeShaderEntryPoints::PointEmission)
             == v + volume - 1);
       }
       require(mdlVolumeCallableBase(n + 1) == base + surface);
