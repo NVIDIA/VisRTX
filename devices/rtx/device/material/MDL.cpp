@@ -319,7 +319,9 @@ static void collectTextureOffsets(
 
 void MDL::prepareVolume()
 {
-  if (!m_volumePending)
+  // RegisteredObject queues a constructor-time flush. It can acquire the
+  // default surface, but has no application commit snapshot for the volume.
+  if (!lastCommitted() || !m_volumePending)
     return;
   auto &mdl = *deviceState()->mdl;
   auto binding = mdl.coordinator.invokeSerial([&] {
@@ -429,6 +431,12 @@ const char *MDL::volumeError() const
 {
   if (!m_volumeError.empty())
     return m_volumeError.c_str();
+  // A material with no successful acquire has no compiler error cached here.
+  // An empty argument *block* is valid; an absent instance is not.
+  if (m_implementationIndex
+          == mdl::MaterialRegistry::INVALID_IMPLEMENTATION_INDEX
+      || !m_volumeArgumentBlockInstance)
+    return "MDL volume binding not prepared";
   if (m_volumeTextureSlots.size()
       > std::extent_v<decltype(MaterialGPUData::MDL::volumeSamplers)>)
     return "too many MDL volume texture resources";
@@ -605,8 +613,7 @@ void MDL::syncSource()
       [&] { return materialRegistry.createArgumentBlock(acquired.arguments); });
   m_diffuseReflectionOnly = acquired.diffuseReflectionOnly;
   m_volumePending = !sourceFailed;
-  m_volumeError =
-      sourceFailed ? "invalid MDL material source" : "volume not prepared";
+  m_volumeError = sourceFailed ? "invalid MDL material source" : "";
   m_volumeSceneData = {};
   m_volumeArgumentBlockInstance.reset();
   m_volumeBodyTextureIds.clear();

@@ -191,7 +191,7 @@ VolumeGPUData MDLVolume::gpuData() const
   const auto *material = dynamic_cast<const MDL *>(m_material.get());
   data.data.mdl.fieldNameId =
       material && m_field ? material->volumeFieldId(m_fieldName) : ~0u;
-  data.data.mdl.material = m_material ? m_material->index() : -1;
+  data.data.mdl.material = m_publishedValid ? m_material->index() : -1;
   data.data.mdl.extinctionMajorant = m_majorant;
   data.data.mdl.numAuxiliaryFields = m_numPublishedAuxiliaryFields;
   data.data.mdl.auxiliaryFields = m_numPublishedAuxiliaryFields

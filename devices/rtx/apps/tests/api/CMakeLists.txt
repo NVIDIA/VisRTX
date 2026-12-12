@@ -59,6 +59,11 @@ if (VISRTX_ENABLE_MDL_SUPPORT)
     endforeach()
   endif()
   make_test(TestMdlVolumeContract)
+  # Shadow the built-in module in this process only, so even the fallback
+  # acquire fails through the real SDK without a device fault-injection hook.
+  add_test(NAME TestMdlVolumeMissingFallback COMMAND TestMdlVolumeContract --missing-fallback)
+  set_tests_properties(TestMdlVolumeMissingFallback PROPERTIES TIMEOUT 300
+    ENVIRONMENT "MDL_USER_PATH=${CMAKE_CURRENT_LIST_DIR}/mdl-missing-fallback")
   make_test(TestPhysicalVolumeEquivalence)
   target_include_directories(TestPhysicalVolumeEquivalence PRIVATE
     ${CMAKE_CURRENT_LIST_DIR}/../../../external/nanovdb/include)
