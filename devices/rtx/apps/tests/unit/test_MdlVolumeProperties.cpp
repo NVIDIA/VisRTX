@@ -14,6 +14,13 @@ void require(bool ok, const char *why)
 int main()
 {
   try {
+    require(validMdlVolumeEmission(vec3(2.f, 0.f, .125f)),
+        "independent nonnegative HDR source");
+    for (float bad : {-1.f,
+             std::numeric_limits<float>::quiet_NaN(),
+             std::numeric_limits<float>::infinity()})
+      require(!validMdlVolumeEmission(vec3(0.f, bad, 1.f)),
+          "invalid source channel");
     float t;
     vec3 color;
     auto convert = [&](vec3 a, vec3 s, float m) {

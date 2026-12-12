@@ -127,6 +127,27 @@ void disjointVolumeScenes()
             && image[2] == 0.f && std::abs(image[3] - .63212056f) < .04f,
         "first real event across disjoint TF and MDL intervals");
   }
+  // Replace black absorption with a clear blue source. It contributes on
+  // every ray in front, but only on paths that survive an intervening TF.
+  anari::setParameter(s.d, s.material, "source", R"mdl(mdl 1.10;
+export material main() = material(volume:material_volume(emission_intensity:color(0,0,1)));)mdl");
+  anari::commitParameters(s.d, s.material);
+  for (const char *mode : {"interactive", "quality"}) {
+    s.mode(mode);
+    for (bool tfFirst : {false, true}) {
+      const std::array<anari::Volume, 2> pair = tfFirst
+          ? std::array<anari::Volume, 2>{s.tf, mdl}
+          : std::array<anari::Volume, 2>{s.mdl, tf};
+      anari::setParameterArray1D(s.d, s.world, "volume", pair.data(), 2);
+      anari::commitParameters(s.d, s.world);
+      const auto image = s.renderImage();
+      const float tol = std::string(mode) == "quality" ? .04f : .015f;
+      require(std::abs(image[0] - .39346934f) < tol && image[1] == 0.f
+              && std::abs(image[2] - (tfFirst ? .60653066f : 1.f)) < tol
+              && std::abs(image[3] - .39346934f) < tol,
+          "clear MDL emission and TF appearance retain their depth order");
+    }
+  }
   anari::release(s.d, mdl);
   anari::release(s.d, tf);
   anari::release(s.d, field);

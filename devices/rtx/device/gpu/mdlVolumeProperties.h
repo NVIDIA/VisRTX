@@ -28,6 +28,14 @@ VISRTX_HOST_DEVICE double mdlSubRn(double a, double b)
 }
 } // namespace detail
 
+VISRTX_HOST_DEVICE bool validMdlVolumeEmission(const vec3 &j)
+{
+  for (int c = 0; c < 3; ++c)
+    if (!(j[c] >= 0.f && j[c] <= FLT_MAX))
+      return false;
+  return true;
+}
+
 // RGB authoring may introduce a few ULPs of cancellation roundoff. This is a
 // relative envelope only: tiny but genuinely chromatic extinction is
 // unsupported.

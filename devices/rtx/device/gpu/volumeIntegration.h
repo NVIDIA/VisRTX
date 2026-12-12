@@ -83,19 +83,25 @@ VISRTX_DEVICE uint32_t volumeCallableIndex(
 // 10–100 candidates running inside the callable.
 // ---------------------------------------------------------------------------
 
+struct VolumeSegmentSample
+{
+  glm::dvec3 emission{0.}; // Integrated up to the collision or interval exit.
+  vec3 albedo{0.f};
+  bool didScatter{false};
+};
+
 VISRTX_DEVICE float sampleDistanceVolume(ScreenSample &ss,
     const VolumeHit &hit,
-    vec3 &albedo,
-    bool &didScatter,
+    VolumeSegmentSample &segment,
     vec3 *normal = nullptr)
 {
+  const auto callable =
+      volumeCallableIndex(ss, hit, VolumeShaderEntryPoints::SampleDistance);
+  if (hit.volume->type == VolumeType::MDL)
+    return optixDirectCall<float>(callable, &ss, &hit, &segment.albedo,
+        &segment.didScatter, normal, &segment.emission);
   return optixDirectCall<float>(
-      volumeCallableIndex(ss, hit, VolumeShaderEntryPoints::SampleDistance),
-      &ss,
-      &hit,
-      &albedo,
-      &didScatter,
-      normal);
+      callable, &ss, &hit, &segment.albedo, &segment.didScatter, normal);
 }
 
 VISRTX_DEVICE void ratioTrackTransmittanceVolume(
@@ -122,7 +128,7 @@ struct VolumeMarchColors
 {
   vec3 appearance{0.f};
   vec3 scatteringAlbedo{0.f};
-  vec3 radiance{0.f};
+  glm::dvec3 radiance{0.};
 };
 
 // ---------------------------------------------------------------------------
@@ -168,6 +174,8 @@ VISRTX_DEVICE float rayMarchAllVolumes(ScreenSample &ss,
     const bool physical = volumeEvent(*hit.volume) == VolumeEvent::Scatter;
     VolumeMarch march{opacity, invSamplingRate};
     march.albedo = physical ? &colors.scatteringAlbedo : &colors.appearance;
+    if (hit.volume->type == VolumeType::MDL)
+      march.emission = &colors.radiance;
     march.normal = normal ? &thisNormal : nullptr;
     march.transmittance = transmittance;
     VolumeScatterSample sample;
@@ -181,7 +189,7 @@ VISRTX_DEVICE float rayMarchAllVolumes(ScreenSample &ss,
     opacity = march.opacity;
     if constexpr (!std::is_same_v<Scatter, std::nullptr_t>) {
       if (march.scatter && glm::any(glm::greaterThan(sample.weight, vec3(0.f))))
-        colors.radiance += shadeScatter(ss, ray, sample);
+        colors.radiance += glm::dvec3(shadeScatter(ss, ray, sample));
     }
 
     // Track closest intersection depth
@@ -213,6 +221,7 @@ struct VolumeDistanceSample
 {
   VolumeEvent event{VolumeEvent::None};
   float anisotropy{0.f};
+  glm::dvec3 emission{0.}; // Sum over all visited intervals.
   vec3 albedo{0.f}; // Appearance color or scattering albedo at the event.
   float depth;
   vec3 normal{0.f};
@@ -234,13 +243,12 @@ VISRTX_DEVICE VolumeDistanceSample sampleDistanceAllVolumes(
     if (!hit.foundHit)
       break;
     hit.localRay.t.upper = glm::min(ray.t.upper, hit.localRay.t.upper);
-    bool didScatter = false;
-    const float depth = sampleDistanceVolume(ss,
-        hit,
-        sample.albedo,
-        didScatter,
-        needNormal ? &sample.normal : nullptr);
-    if (didScatter) {
+    VolumeSegmentSample segment;
+    const float depth = sampleDistanceVolume(
+        ss, hit, segment, needNormal ? &sample.normal : nullptr);
+    sample.emission += segment.emission;
+    if (segment.didScatter) {
+      sample.albedo = segment.albedo;
       sample.depth = depth;
       sample.event = volumeEvent(*hit.volume);
       if (hit.volume->type == VolumeType::PRINCIPLED)

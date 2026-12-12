@@ -60,8 +60,9 @@ void slab(Scene &s)
   anari::commitParameters(s.d, s.camera);
   anari::setParameter(s.d, s.material, "source", R"mdl(mdl 1.10;
 import ::df::*;
-export material main() = material(volume:material_volume(
-  absorption_coefficient:color(0,1,0), scattering_coefficient:color(1,0,1)));)mdl");
+export material main(uniform color j=color(0)) = material(volume:material_volume(
+  absorption_coefficient:color(0,1,0), scattering_coefficient:color(1,0,1),
+  emission_intensity:j));)mdl");
   anari::commitParameters(s.d, s.material);
   anari::unsetParameter(s.d, s.world, "light");
   anari::commitParameters(s.d, s.world);
@@ -76,9 +77,15 @@ export material main() = material(volume:material_volume(
   anari::commitParameters(s.d, s.world);
   anari::setParameter(s.d, s.renderer, "ambientRadiance", 1.f);
   anari::commitParameters(s.d, s.renderer);
+  // Only green emits; it absorbs but cannot scatter ambient radiance.
+  anari::setParameter(s.d, s.material, "j", V3{0, 1, 0});
+  anari::commitParameters(s.d, s.material);
   const auto ambient = s.renderImage();
   near("ambient in scattering channel", ambient[0], hdri[0], .012);
+  near("unaffected integrated emission", ambient[1], -std::expm1(-1.), .002);
   near("unaffected coverage", ambient[3], hdri[3], .002);
+  anari::setParameter(s.d, s.material, "j", V3{});
+  anari::commitParameters(s.d, s.material);
   anari::setParameter(s.d, s.renderer, "pixelSamples", 16);
   anari::setParameter(s.d, s.renderer, "ambientRadiance", 0.f);
   anari::commitParameters(s.d, s.renderer);
@@ -89,11 +96,25 @@ export material main() = material(volume:material_volume(
   const double forward = integrate(
       [](double x) { return std::exp(-x) * std::exp(-(1. - x)); });
   near("backlit isotropic slab", s.renderImage()[0], forward, .015);
+  // Keep this M4 reference free of secondary illumination from j: only
+  // green emits, and its extinction is entirely absorption. Red still
+  // scatters the directional light with the original unit coefficient.
+  anari::setParameter(s.d, s.renderer, "pixelSamples", 2048);
+  anari::commitParameters(s.d, s.renderer);
+  anari::setParameter(s.d, s.material, "j", V3{0, 1, 0});
+  anari::commitParameters(s.d, s.material);
+  const auto combined = s.renderImage();
+  near("emission and scattering add",
+      combined[0] + combined[1],
+      forward - std::expm1(-1.),
+      .015);
   // The uniform part of the instance proposal makes the inverse-pick
   // weight vary even for two co-directional lights. Keep the same analytic
   // tolerance, but average enough draws for the joint light/position PDF.
   anari::setParameter(s.d, s.renderer, "pixelSamples", 512);
   anari::commitParameters(s.d, s.renderer);
+  anari::setParameter(s.d, s.material, "j", V3{});
+  anari::commitParameters(s.d, s.material);
   auto brighter = anari::newObject<anari::Light>(s.d, "directional");
   anari::setParameter(s.d, brighter, "irradiance", float(12 * pi));
   anari::setParameter(s.d, brighter, "direction", V3{0, 0, -1});

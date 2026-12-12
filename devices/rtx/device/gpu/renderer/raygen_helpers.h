@@ -40,6 +40,7 @@
 #include "gpu/sampleOrdinal.h"
 #include "gpu/shadingState.h"
 #include "gpu/volumeIntegration.h"
+#include "gpu/volumeRadiance.h"
 
 // Shared helper functions for ray generation across renderers
 
@@ -161,7 +162,8 @@ VISRTX_DEVICE void renderPixel(
           &volumeNormal,
           scatter);
 
-      outputColor += remainingT * volumeColors.radiance;
+      outputColor += narrowVolumeRadiance(
+          glm::dvec3(remainingT) * volumeColors.radiance);
       outputColor += remainingT * volumeColors.appearance;
 
       bool volumeHit = volumeDepth < hitDist;

@@ -195,6 +195,7 @@ struct VolumeMarch
   // In/out throughput on HDR volume-source paths. Coverage can round to one
   // while a bright source still contributes appreciable radiance.
   float *transmittance{nullptr};
+  glm::dvec3 *emission{nullptr}; // Additive radiance only; null on shadow paths.
 };
 
 struct VolumeHit

@@ -46,6 +46,7 @@
 #include "gpu/sampleLight.h"
 #include "gpu/sampleOrdinal.h"
 #include "gpu/shadingState.h"
+#include "gpu/volumeRadiance.h"
 #include "gpu/volumeIntegration.h"
 #include "gpu/volumePhase.h"
 
@@ -678,6 +679,9 @@ VISRTX_GLOBAL void __raygen__()
 
       auto volumeSample = sampleDistanceAllVolumes(
           ss, volumeRay, RayType::PRIMARY, isFirstBounce);
+
+      sample.color += narrowVolumeRadiance(
+          glm::dvec3(sampleContribution) * volumeSample.emission * appearanceWeight);
 
       if (volumeSample.event != VolumeEvent::None) {
         accumulateValue(sample.opacity, 1.0f, sample.opacity);
