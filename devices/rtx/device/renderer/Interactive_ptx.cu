@@ -327,8 +327,7 @@ struct InteractiveShadingPolicy
     // discarded here to avoid double-counting the transmitted background.
     NextRay nextRay = materialNextRay(shadingState, ray, ss.rs);
     if (!continuesThroughSurface(nextRay)
-        && glm::any(glm::greaterThan(
-            nextRay.contributionWeight, glm::vec3(MIN_CONTRIBUTION_EPSILON)))) {
+        && glm::any(glm::greaterThan(nextRay.contributionWeight, vec3(0.f)))) {
       Ray bounceRay = {
           hit.hitpoint + hit.Ng * hit.epsilon, normalize(nextRay.direction)};
 
