@@ -510,10 +510,13 @@ struct MaterialGPUData
     const MDLSceneDataBinding *sceneData;
     uint32_t numSceneData;
     const char *argBlock;
+    const char *volumeArgBlock;
     uint32_t numSamplers;
     // Should be sized according to MDL's execution context
     // configuration. See MDLCompiler.cpp.
     DeviceObjectIndex samplers[32];
+    uint32_t numVolumeSamplers;
+    DeviceObjectIndex volumeSamplers[32];
   };
 
   uint32_t callableBaseIndex{~0u};
@@ -662,6 +665,7 @@ enum class VolumeType
 {
   TF1D,
   PRINCIPLED,
+  MDL,
   UNKNOWN
 };
 
@@ -690,6 +694,12 @@ struct VolumeGPUData
       float globalDensityMax;
       float anisotropy;
     } principled;
+    struct
+    {
+      DeviceObjectIndex material;
+      float extinctionMajorant;
+      uint32_t fieldNameId;
+    } mdl;
   } data;
   float stepSize;
   box3 bounds;
@@ -704,6 +714,7 @@ VISRTX_HOST_DEVICE VolumeEvent volumeEvent(const VolumeGPUData &volume)
   case VolumeType::TF1D:
     return VolumeEvent::Appearance;
   case VolumeType::PRINCIPLED:
+  case VolumeType::MDL:
     return VolumeEvent::Scatter;
   default:
     return VolumeEvent::None;

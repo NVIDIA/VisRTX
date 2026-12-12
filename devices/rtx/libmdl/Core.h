@@ -142,7 +142,10 @@ class Core
       const mi::neuraylib::IFunction_definition *,
       bool classCompilation = true);
 
-  const mi::neuraylib::ITarget_code *getPtxTargetCode(
+  const mi::neuraylib::ITarget_code *getSurfacePtxTargetCode(
+      const mi::neuraylib::ICompiled_material *compiledMaterial,
+      mi::neuraylib::ITransaction *transaction);
+  const mi::neuraylib::ITarget_code *getVolumePtxTargetCode(
       const mi::neuraylib::ICompiled_material *compiledMaterial,
       mi::neuraylib::ITransaction *transaction);
 
@@ -152,6 +155,15 @@ class Core
   std::string resolveModule(std::string_view moduleId);
 
  private:
+  enum class TargetRole
+  {
+    Surface,
+    Volume
+  };
+  const mi::neuraylib::ITarget_code *compileTarget(
+      const mi::neuraylib::ICompiled_material *compiledMaterial,
+      mi::neuraylib::ITransaction *transaction,
+      TargetRole role);
   Core(mi::neuraylib::INeuray *neuray, mi::base::ILogger *logger);
 
   // Raw load_module_from_string wrapper. Returns the MDL result code:

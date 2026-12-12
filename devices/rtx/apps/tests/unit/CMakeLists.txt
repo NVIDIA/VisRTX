@@ -22,6 +22,13 @@ target_link_libraries(rtx_test_VolumePhase PRIVATE visrtx::glm)
 target_compile_features(rtx_test_VolumePhase PRIVATE cxx_std_17)
 add_test(NAME rtx::VolumePhase COMMAND rtx_test_VolumePhase)
 
+add_executable(rtx_test_MdlVolumeProperties test_MdlVolumeProperties.cpp)
+target_include_directories(rtx_test_MdlVolumeProperties PRIVATE
+  ${CMAKE_CURRENT_LIST_DIR}/../../../device)
+target_link_libraries(rtx_test_MdlVolumeProperties PRIVATE visrtx::glm)
+target_compile_features(rtx_test_MdlVolumeProperties PRIVATE cxx_std_17)
+add_test(NAME rtx::MdlVolumeProperties COMMAND rtx_test_MdlVolumeProperties)
+
 # GPU unit test using the same compiled RGB kernel as the device library.
 add_executable(rtx_test_RGBExpansion test_RGBExpansion.cpp
   $<TARGET_OBJECTS:visrtx_cuda_rgb_expansion>)

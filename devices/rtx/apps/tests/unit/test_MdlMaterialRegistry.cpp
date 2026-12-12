@@ -64,7 +64,7 @@ export material main(uniform color tint=color(0.2)) = material(
   auto m = make_handle(core.getCompiledMaterial(def.get()));
   check(bool(m), "failed to compile layout fixture");
 
-  auto target = make_handle(core.getPtxTargetCode(m.get(), tx.get()));
+  auto target = make_handle(core.getSurfacePtxTargetCode(m.get(), tx.get()));
   check(bool(target), "missing surface target");
 
   // Creating and dropping a source descriptor must give back its SDK layout
