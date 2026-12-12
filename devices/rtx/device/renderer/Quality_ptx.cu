@@ -53,7 +53,6 @@
 
 namespace visrtx {
 
-constexpr float PATH_CONTRIBUTION_EPSILON = 1.0e-8f;
 constexpr float ATTENUATION_EPSILON = std::numeric_limits<float>::epsilon();
 // Pre-shadow skip: a contribution below SHADOW_SKIP_EPSILON can't survive RGB
 // quantisation even unattenuated, so skipping the trace entirely costs nothing.
@@ -99,16 +98,19 @@ VISRTX_DEVICE bool shouldTerminatePath(ScreenSample &ss,
     int rrStartDepth = RUSSIAN_ROULETTE_START_DEPTH,
     float maxSurvivalProb = 0.95f)
 {
-  if (glm::all(glm::lessThan(contribution, vec3(PATH_CONTRIBUTION_EPSILON))))
+  const float maxContribution =
+      glm::max(contribution.x, glm::max(contribution.y, contribution.z));
+  if (!(maxContribution > 0.f))
     return true;
 
   if (!useRussianRoulette || depth < rrStartDepth)
     return false;
 
-  const float maxContribution =
-      glm::max(contribution.x, glm::max(contribution.y, contribution.z));
-  const float survivalProb = glm::min(maxSurvivalProb, maxContribution);
-  if (pcg_uniform(&ss.rs) > survivalProb)
+  // Match the rescaling probability to the discrete uniform draw. Even a
+  // very dim path has one chance in 2^24 to reach a bright source.
+  const float survivalProb =
+      ceilf(glm::min(maxContribution, maxSurvivalProb) * 0x1p24f) * 0x1p-24f;
+  if (pcg_uniform(&ss.rs) >= survivalProb)
     return true;
 
   contribution /= survivalProb;

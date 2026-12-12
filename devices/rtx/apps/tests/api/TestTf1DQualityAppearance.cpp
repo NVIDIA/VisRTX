@@ -259,6 +259,15 @@ int testSurfacePaths(anari::Device d)
   anari::commitParameters(d, s.renderer);
   slab(s, -2, RED, 1);
   failures += check("mirror continuation", s.render(), {.75f, 0, 0, 1});
+
+  // The small reflected throughput still returns unit radiance from an HDR slab.
+  anari::setParameter(d, m, "baseColor", Vec3{1e-9f, 1e-9f, 1e-9f});
+  anari::commitParameters(d, m);
+  slab(s, -2, {1e9f, 0, 0}, 1);
+  failures += check("low-throughput HDR reflection", s.render(), {1, 0, 0, 1});
+
+  slab(s, -2, RED, 1);
+  anari::setParameter(d, m, "baseColor", Vec3{.75f, .75f, .75f});
   anari::setParameter(d, m, "roughness", 1.f);
   anari::setParameter(d, m, "metallic", 0.f);
   anari::commitParameters(d, m);
