@@ -455,11 +455,38 @@ VISRTX_DEVICE bool sceneDataValue(TextureHandler const *self,
       && isfinite(value.w);
 }
 
+// Auxiliary fields share the current volume instance's object space, but
+// each sampler maps the probe into its own grid.
+VISRTX_DEVICE bool auxiliarySceneDataFloat(
+    const TextureHandler &handler, uint32_t id, float &value)
+{
+  const auto *scene = handler.volumeSceneData;
+  if (!scene)
+    return false;
+
+  uint32_t lo = 0, hi = scene->count;
+  while (lo < hi) {
+    const auto mid = lo + (hi - lo) / 2;
+    if (scene->bindings[mid].id < id)
+      lo = mid + 1;
+    else
+      hi = mid;
+  }
+  if (lo == scene->count || scene->bindings[lo].id != id)
+    return false;
+
+  return probeSpatialField(
+      *handler.fd, scene->bindings[lo].field, scene->objectPosition, value);
+}
+
 VISRTX_CALLABLE bool scene_data_isvalid(TextureHandler const *self_base,
     ShadingStateMaterial *state,
     unsigned scene_data_id)
 {
   if (self_base->sceneDataFloat && self_base->sceneDataFloat->id == scene_data_id)
+    return true;
+  float sample;
+  if (auxiliarySceneDataFloat(*self_base, scene_data_id, sample))
     return true;
   const auto slot = sceneDataSlot(self_base, scene_data_id);
   return slot < 5 && (self_base->attributePresentMask & (1u << slot));
@@ -529,6 +556,9 @@ VISRTX_CALLABLE float scene_data_lookup_float(TextureHandler const *self_base,
 {
   if (self_base->sceneDataFloat && self_base->sceneDataFloat->id == scene_data_id)
     return uniform_lookup ? default_value : self_base->sceneDataFloat->value;
+  float sample;
+  if (!uniform_lookup && auxiliarySceneDataFloat(*self_base, scene_data_id, sample))
+    return sample;
   vec4 value;
   return sceneDataValue(self_base, state, scene_data_id, uniform_lookup, value)
       ? value.x

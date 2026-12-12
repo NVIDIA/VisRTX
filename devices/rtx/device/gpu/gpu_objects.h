@@ -511,6 +511,7 @@ struct MaterialGPUData
     uint32_t numSceneData;
     const char *argBlock;
     const char *volumeArgBlock;
+    uint32_t implementationIndex;
     uint32_t numSamplers;
     // Should be sized according to MDL's execution context
     // configuration. See MDLCompiler.cpp.
@@ -679,6 +680,12 @@ struct TF1DVolumeGPUData
   float uniformOpacity;
 };
 
+struct MDLVolumeFieldBinding
+{
+  uint32_t id;
+  DeviceObjectIndex field;
+};
+
 struct VolumeGPUData
 {
   VolumeType type{VolumeType::UNKNOWN};
@@ -699,6 +706,8 @@ struct VolumeGPUData
       DeviceObjectIndex material;
       float extinctionMajorant;
       uint32_t fieldNameId;
+      uint32_t numAuxiliaryFields;
+      const MDLVolumeFieldBinding *auxiliaryFields;
     } mdl;
   } data;
   float stepSize;
@@ -1052,6 +1061,7 @@ struct FogGPUData
 
 struct RendererGPUData
 {
+  uint32_t mdlVolumeCallableBaseIndex;
   RendererParametersGPUData params;
   FogGPUData fog;
   BackgroundMode backgroundMode;

@@ -107,6 +107,7 @@ VISRTX_CALLABLE void __direct_callable__init(MDLShadingState *shadingState,
   static_assert(libmdl::kNumTextureSpaces == 4);
   auto &attributes = shadingState->textureHandler;
   attributes.sceneDataFloat = nullptr;
+  attributes.volumeSceneData = nullptr;
   attributes.attributePresentMask = 0;
   attributes.attributeUniformMask = 0;
   // Resolve once per hit for both texture coordinates and named scene data.

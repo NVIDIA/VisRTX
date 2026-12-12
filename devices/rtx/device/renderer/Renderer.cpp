@@ -397,6 +397,7 @@ Span<std::string> Renderer::missSbtNames() const
 
 void Renderer::populateFrameData(FrameGPUData &fd) const
 {
+  fd.renderer.mdlVolumeCallableBaseIndex = m_mdlVolumeCallableBaseIndex;
   if (m_backgroundImage && m_backgroundTexture) {
     fd.renderer.backgroundMode = BackgroundMode::IMAGE;
     fd.renderer.background.texobj = m_backgroundTexture;
@@ -1076,7 +1077,18 @@ void Renderer::initOptixPipeline()
       // into registry storage may escape this task.
       auto snapshot = state.mdl->coordinator.invokeSerial(
           [&] { return state.mdl->materialRegistry.ptxSnapshot(); });
-      auto &ptxBlobs = snapshot.blobs;
+      // Independent sparse sections: all surfaces, then all volumes. Module
+      // ownership/dedup remains independent of placement and argument layouts.
+      const size_t materialSlots = snapshot.blobs.size();
+      assert(snapshot.volumeBlobs.size() == materialSlots);
+      m_mdlVolumeCallableBaseIndex =
+          mdlVolumeCallableBase(uint32_t(materialSlots));
+      std::vector<std::vector<char>> ptxBlobs;
+      ptxBlobs.reserve(2 * materialSlots);
+      for (auto &blob : snapshot.blobs)
+        ptxBlobs.push_back(std::move(blob));
+      for (auto &blob : snapshot.volumeBlobs)
+        ptxBlobs.push_back(std::move(blob));
 
       const auto pipelineCompileOptions =
           makeVisRTXOptixPipelineCompileOptions();
@@ -1183,9 +1195,12 @@ void Renderer::initOptixPipeline()
 
       // Phase 2: preserve the sparse SBT order without submitting empty
       // descriptors or adding placeholder handles to the ownership list.
-      for (const auto representative : representatives)
+      for (std::size_t i = 0; i < materialSlots; ++i)
         appendMdlSurfaceCallables(
-            callableDescs, mdlRecordGroups, modules[representative]);
+            callableDescs, mdlRecordGroups, modules[representatives[i]]);
+      for (std::size_t i = materialSlots; i < modules.size(); ++i)
+        appendMdlVolumeCallables(
+            callableDescs, mdlRecordGroups, modules[representatives[i]]);
 
       m_mdlPipelineVersion = snapshot.timestamp;
     }
@@ -1335,6 +1350,7 @@ void Renderer::releasePipeline()
 #ifdef USE_MDL
   m_failedMdlModuleVersion.reset();
 #endif
+  m_mdlVolumeCallableBaseIndex = ~0u;
   // Reverse creation order: pipeline, then the program groups it linked, then
   // the modules the callables were built from.
   if (m_pipeline) {

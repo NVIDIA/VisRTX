@@ -887,9 +887,13 @@ MaterialGPUData MDL::gpuData() const
   retval.callableBaseIndex = m_implementationIndex
           == mdl::MaterialRegistry::INVALID_IMPLEMENTATION_INDEX
       ? ~0u
-      : uint32_t(SbtCallableEntryPoints::Last)
-          + m_implementationIndex * uint32_t(SurfaceShaderEntryPoints::Count);
+      : mdlSurfaceCallableIndex(uint32_t(m_implementationIndex),
+            SurfaceShaderEntryPoints::Initialize);
 
+  retval.materialData.mdl.implementationIndex = m_implementationIndex
+          == mdl::MaterialRegistry::INVALID_IMPLEMENTATION_INDEX
+      ? ~0u
+      : uint32_t(m_implementationIndex);
   retval.materialData.mdl.volumeArgBlock =
       m_volumeArgBlockBuffer.ptrAs<const char>();
   retval.materialData.mdl.sceneData =

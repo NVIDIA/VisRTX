@@ -1,0 +1,25 @@
+// Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: BSD-3-Clause
+mdl 1.8;
+import ::df::*;
+import ::math::*;
+import ::scene::*;
+
+// Example only: the built-in transferFunction1D volume subtype is unchanged.
+// Bind the Volume's value field with fieldName="density" and provide a
+// conservative extinctionMajorant >= extinction_scale (finite nonnegative scale,
+// RGB albedos in [0,1]).
+export material volume_transfer_function(
+    uniform color low_color = color(0.1, 0.2, 0.8),
+    uniform color high_color = color(0.8, 0.9, 1.0),
+    uniform float extinction_scale = 1.0)
+= let {
+    float x = math::clamp(scene::data_lookup_float("density", 0.0), 0.0, 1.0);
+    color albedo = math::lerp(low_color, high_color, x);
+    // At the upper endpoint, leave four FP32 epsilons for the independent
+    // rounding of absorption and scattering. Keep the rest of the ramp intact.
+    float extinction = extinction_scale * math::min(x, 0.9999995231628418);
+} in material(volume: material_volume(
+    scattering: df::anisotropic_vdf(directional_bias: 0.0),
+    scattering_coefficient: extinction * albedo,
+    absorption_coefficient: extinction * (color(1.0) - albedo)));

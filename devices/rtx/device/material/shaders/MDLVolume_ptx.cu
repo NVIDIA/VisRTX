@@ -9,10 +9,7 @@
 #include "gpu/shadingState.h"
 #include "gpu/volumeIntegrationDetail.h"
 #include "spatial_field/CustomFieldSamplerInline.h"
-#include "spatial_field/NvdbRectilinearSamplerInline.h"
-#include "spatial_field/NvdbRegularSamplerInline.h"
-#include "spatial_field/StructuredRectilinearSamplerInline.h"
-#include "spatial_field/StructuredRegularSamplerInline.h"
+#include "spatial_field/FieldSamplerDispatch.h"
 
 using namespace visrtx;
 using Init = mi::neuraylib::Bsdf_init_function;
@@ -50,6 +47,9 @@ static VISRTX_DEVICE bool volumeCoefficients(const FrameGPUData *fd,
   state.textureHandler.fd = fd;
   const MDLSceneDataFloat binding{hit->volume->data.mdl.fieldNameId, scalar};
   state.textureHandler.sceneDataFloat = binding.id == ~0u ? nullptr : &binding;
+  const MDLVolumeSceneData sceneData{hit->volume->data.mdl.auxiliaryFields,
+      hit->volume->data.mdl.numAuxiliaryFields, *position};
+  state.textureHandler.volumeSceneData = sceneData.count ? &sceneData : nullptr;
   state.textureHandler.samplers = md.volumeSamplers;
   state.textureHandler.numSamplers = md.numVolumeSamplers;
   state.resData = {nullptr, &state.textureHandler};
@@ -79,7 +79,7 @@ struct MdlMedium
   const VolumeHit &hit;
   VISRTX_DEVICE GridTraversal segments(const Ray &ray) const
   {
-    return GridTraversal(ray, ivec3(1), hit.volume->bounds);
+    return GridTraversal(ray, ivec3(1), hit.volume->bounds, /*alreadyClipped=*/true);
   }
   VISRTX_DEVICE vec2 extinctionBounds(size_t) const
   {
@@ -130,7 +130,7 @@ static VISRTX_DEVICE vec3 sampleNormal(
   return vec3(0.f);
 }
 
-// Select the existing typed sampler once at entry, not at each field probe.
+// Select the primary sampler once per segment, or use the procedural domain.
 template <typename Fn>
 VISRTX_DEVICE void withFieldSampler(
     const FrameGPUData &fd, const VolumeHit &hit, Fn fn)
@@ -142,60 +142,12 @@ VISRTX_DEVICE void withFieldSampler(
     return;
   }
   const auto &field = fd.registry.fields[index];
-#define FIELD_CASE(ENTRY, TYPE, INIT)                                          \
-  case SbtCallableEntryPoints::ENTRY: {                                        \
-    SamplerStateBox<TYPE> box;                                                 \
-    INIT(box.state, &field);                                                   \
-    fn(box.state, field);                                                      \
-    return;                                                                    \
-  }
-  switch (field.samplerCallableIndex) {
-    FIELD_CASE(SpatialFieldSamplerRegular,
-        StructuredRegularSamplerState,
-        initStructuredRegularSampler);
-    FIELD_CASE(SpatialFieldSamplerRectilinear,
-        StructuredRectilinearSamplerState,
-        initStructuredRectilinearSampler);
-    FIELD_CASE(SpatialFieldSamplerNvdbFp4,
-        NvdbRegularSamplerState<nanovdb::Fp4>,
-        initNvdbSampler);
-    FIELD_CASE(SpatialFieldSamplerNvdbFp8,
-        NvdbRegularSamplerState<nanovdb::Fp8>,
-        initNvdbSampler);
-    FIELD_CASE(SpatialFieldSamplerNvdbFp16,
-        NvdbRegularSamplerState<nanovdb::Fp16>,
-        initNvdbSampler);
-    FIELD_CASE(SpatialFieldSamplerNvdbFpN,
-        NvdbRegularSamplerState<nanovdb::FpN>,
-        initNvdbSampler);
-    FIELD_CASE(SpatialFieldSamplerNvdbFloat,
-        NvdbRegularSamplerState<float>,
-        initNvdbSampler);
-    FIELD_CASE(SpatialFieldSamplerNvdbRectilinearFp4,
-        NvdbRectilinearSamplerState<nanovdb::Fp4>,
-        initNvdbRectilinearSampler);
-    FIELD_CASE(SpatialFieldSamplerNvdbRectilinearFp8,
-        NvdbRectilinearSamplerState<nanovdb::Fp8>,
-        initNvdbRectilinearSampler);
-    FIELD_CASE(SpatialFieldSamplerNvdbRectilinearFp16,
-        NvdbRectilinearSamplerState<nanovdb::Fp16>,
-        initNvdbRectilinearSampler);
-    FIELD_CASE(SpatialFieldSamplerNvdbRectilinearFpN,
-        NvdbRectilinearSamplerState<nanovdb::FpN>,
-        initNvdbRectilinearSampler);
-    FIELD_CASE(SpatialFieldSamplerNvdbRectilinearFloat,
-        NvdbRectilinearSamplerState<float>,
-        initNvdbRectilinearSampler);
-  case SbtCallableEntryPoints::SpatialFieldSamplerCustom: {
+  if (field.samplerCallableIndex == SbtCallableEntryPoints::SpatialFieldSamplerCustom) {
     VolumeSamplingState state;
     initSamplerState(state, field);
     fn(state, field);
-    return;
-  }
-  default:
-    return;
-  }
-#undef FIELD_CASE
+  } else
+    dispatchBuiltinFieldSampler(field, fn);
 }
 
 VISRTX_CALLABLE float __direct_callable__volumeSampleDistance(ScreenSample *ss,
@@ -209,7 +161,7 @@ VISRTX_CALLABLE float __direct_callable__volumeSampleDistance(ScreenSample *ss,
   float distance = hit->localRay.t.upper;
   MdlMedium medium{*ss, *hit};
   withFieldSampler(*ss->frameData, *hit, [&](auto &state, const auto &field) {
-    distance = detail::woodcockSampleDistance(*ss,
+    distance = detail::woodcockSampleDistance</*SkipMissingFieldSamples=*/false>(*ss,
         *hit,
         state,
         field,
@@ -225,7 +177,7 @@ VISRTX_CALLABLE void __direct_callable__volumeRatioTrackTransmittance(
 {
   MdlMedium medium{*ss, *hit};
   withFieldSampler(*ss->frameData, *hit, [&](auto &state, const auto &field) {
-    detail::woodcockRatioTrackTransmittance(
+    detail::woodcockRatioTrackTransmittance</*SkipMissingFieldSamples=*/false>(
         *ss, *hit, state, field, *attenuation, medium);
   });
 }
@@ -236,9 +188,11 @@ VISRTX_CALLABLE float __direct_callable__volumeRayMarch(ScreenSample *ss,
   float depth = FLT_MAX;
   if (march->normal)
     *march->normal = vec3(0.f);
+  if (hit->volume->data.mdl.extinctionMajorant == 0.f)
+    return depth;
   MdlMedium medium{*ss, *hit};
   withFieldSampler(*ss->frameData, *hit, [&](auto &state, const auto &field) {
-    depth = detail::latticeRayMarchVolume(
+    depth = detail::latticeRayMarchVolume</*SkipMissingFieldSamples=*/false>(
         *ss, *hit, state, field, *march, medium);
   });
   return depth;

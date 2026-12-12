@@ -133,6 +133,7 @@ struct Renderer : public Object
   DeviceBuffer m_hitgroupRecordsBuffer;
   DeviceBuffer m_materialRecordsBuffer;
   OptixShaderBindingTable m_sbt{};
+  uint32_t m_mdlVolumeCallableBaseIndex{~0u};
 
  private:
   void initOptixPipeline();
