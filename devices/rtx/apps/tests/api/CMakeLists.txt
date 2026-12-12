@@ -272,6 +272,17 @@ if (VISRTX_ENABLE_MDL_SUPPORT)
   make_test(TestEmissiveMdlLight)
   make_test(TestEmissionDescriptorPolicy)
   make_test(TestMdlPipelineRebuild)
+  make_test(TestMdlPipelineFailure)
+  # This test substitutes a live PTX blob on the registry's owning thread.
+  # Use the exact private device layout and its matching DSO (as for AreaCDF).
+  target_compile_definitions(TestMdlPipelineFailure PRIVATE
+    $<TARGET_PROPERTY:anari_library_visrtx,COMPILE_DEFINITIONS>)
+  target_include_directories(TestMdlPipelineFailure PRIVATE
+    $<TARGET_PROPERTY:anari_library_visrtx,INCLUDE_DIRECTORIES>)
+  target_link_libraries(TestMdlPipelineFailure PRIVATE
+    CUDA::cudart visrtx::glm nonstd::scope-lite)
+  set_tests_properties(TestMdlPipelineFailure PROPERTIES TIMEOUT 120 ENVIRONMENT
+    "LD_LIBRARY_PATH=$<TARGET_FILE_DIR:anari_library_visrtx>:$ENV{LD_LIBRARY_PATH}")
   make_test(TestMdlModuleReuse)
   set_tests_properties(TestMdlModuleReuse PROPERTIES TIMEOUT 120)
   add_test(NAME TestMdlModuleReuseSerial COMMAND TestMdlModuleReuse)

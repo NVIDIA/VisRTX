@@ -143,7 +143,7 @@ struct Frame : public helium::BaseFrame, public DeviceObject<FrameGPUData>
   cudaEvent_t m_eventStart;
   cudaEvent_t m_eventEnd;
 
-  float m_duration{0.f};
+  bool m_hasFrameDuration{false};
 
   bool m_frameChanged{false};
   helium::TimeStamp m_cameraLastChanged{0};

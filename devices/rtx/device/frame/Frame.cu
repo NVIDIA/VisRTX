@@ -615,9 +615,12 @@ bool Frame::getProperty(const std::string_view &name,
   if (type == ANARI_FLOAT32 && name == "duration") {
     if (flags & ANARI_WAIT)
       wait();
-    cudaEventElapsedTime(&m_duration, m_eventStart, m_eventEnd);
-    m_duration /= 1000;
-    helium::writeToVoidP(ptr, m_duration);
+    float milliseconds = 0.f;
+    if (m_hasFrameDuration
+        && cudaEventElapsedTime(&milliseconds, m_eventStart, m_eventEnd)
+            != cudaSuccess)
+      return false;
+    helium::writeToVoidP(ptr, milliseconds / 1000.f);
     return true;
   } else if (type == ANARI_INT32 && name == "numSamples") {
     if (flags & ANARI_WAIT)
@@ -720,8 +723,22 @@ void Frame::renderFrame()
   if (!m_nextFrameReset && sampleLimit > 0 && hd.fb.frameID >= sampleLimit)
     return;
 
+  m_hasFrameDuration = false;
   cudaEventRecord(m_eventStart, state.stream);
 
+  // Select the pipeline and its matching SBT before consuming a reset or
+  // advancing sample state. A failed MDL build skips this launch.
+  const auto pipeline = m_renderer->pipeline();
+  if (!pipeline) {
+    // The build reported its error. A cached failure must stay silent and
+    // leave any pending accumulation reset for newFrame() on a real launch.
+    m_frameMappedOnce = true; // No open map ranges for mapColorBuffer to close.
+    instrument::rangePop(); // frame setup
+    instrument::rangePop(); // Frame::renderFrame()
+    instrument::rangePop(); // frame + map
+    return;
+  }
+  const auto *sbt = m_renderer->sbt();
   m_renderer->populateFrameData(hd);
   m_camera->populateFrameData(hd.camera, hd.fb.size);
   hd.world = m_world->gpuData();
@@ -786,11 +803,11 @@ void Frame::renderFrame()
   }
 
   instrument::rangePush("optixLaunch()");
-  OPTIX_CHECK(optixLaunch(m_renderer->pipeline(),
+  OPTIX_CHECK(optixLaunch(pipeline,
       state.stream,
       (CUdeviceptr)deviceData(),
       payloadBytes(),
-      m_renderer->sbt(),
+      sbt,
       checkerboarding() ? (hd.fb.size.x + 1) / 2 : hd.fb.size.x,
       checkerboarding() ? (hd.fb.size.y + 1) / 2 : hd.fb.size.y,
       1));
@@ -885,6 +902,7 @@ void Frame::renderFrame()
 
   instrument::rangePop(); // render all frames
   cudaEventRecord(m_eventEnd, state.stream);
+  m_hasFrameDuration = true;
   instrument::rangePop(); // Frame::renderFrame()
   instrument::rangePush("time until FB map");
 }

@@ -180,6 +180,7 @@ class MaterialRegistry
       const libmdl::ArgumentBlockDescriptor &uuid) const;
 
  private:
+  friend struct MaterialRegistryTestAccess;
   // Owned compile output passed from a worker to the coordinator.
   struct CompileProduct
   {

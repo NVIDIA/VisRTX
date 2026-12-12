@@ -35,8 +35,10 @@
 #include "array/Array2D.h"
 #include "gpu/gpu_objects.h"
 #include "utility/CudaImageTexture.h"
+#ifdef USE_MDL
+#include "libmdl/TimeStamp.h"
+#endif
 // optix
-#include <helium/utility/TimeStamp.h>
 #include <optix.h>
 #include <optional>
 // std
@@ -156,7 +158,9 @@ struct Renderer : public Object
   float m_defaultAmbientRadiance{0.f};
 
 #ifdef USE_MDL
-  helium::TimeStamp m_lastMDLMaterialLibraryUpdateCheck{};
+  libmdl::TimeStamp m_mdlPipelineVersion{};
+  // A null pipeline is retryable unless a live module failed at this version.
+  std::optional<libmdl::TimeStamp> m_failedMdlModuleVersion;
 #endif // defined(USE_MDL)
 };
 
