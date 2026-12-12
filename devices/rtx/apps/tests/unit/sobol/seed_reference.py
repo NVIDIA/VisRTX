@@ -57,7 +57,8 @@ for seed in [0, 1, 0x12345678, mask]:
                 for bit, column in enumerate(row):
                     if index & (1 << bit):
                         raw ^= column
-                grid = scramble(raw, vertex ^ ((d + 1) * 0x9e3779b9 & mask)) >> 8
+                dim_seed = finalizer(vertex ^ ((d + 1) * 0x9e3779b9 & mask))
+                grid = scramble(raw, dim_seed) >> 8
                 text += " ".join(f"{v:08x}" for v in
                                  [x, y, seed, bounce, transparency, index, d, pixel, vertex, grid]) + "\n"
 (here / "seed-vectors.txt").write_text(text)

@@ -165,7 +165,11 @@ VISRTX_HOST_DEVICE float sobolFloat(uint32_t scrambled)
 VISRTX_HOST_DEVICE float owenSobol(
     uint32_t sampleIndex, uint32_t dimension, uint32_t pixelSeed)
 {
-  const uint32_t dimSeed = pixelSeed ^ (0x9e3779b9u * (dimension + 1u));
+  // At ordinal zero, FastOwen maps the seed's low bit to the sample's
+  // high bit. XOR alone would lock every dimension pair into just two
+  // quadrants across pixels. Mix the pixel and dimension together first.
+  const uint32_t dimSeed =
+      detail::owenSeedFinalizer(pixelSeed ^ (0x9e3779b9u * (dimension + 1u)));
   const uint32_t scrambled =
       owenScramble(sobolUInt(sampleIndex, dimension), dimSeed);
   return sobolFloat(scrambled);
