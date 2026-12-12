@@ -7,9 +7,12 @@
 #include <array>
 #include <cassert>
 #include <cctype>
+#include <charconv>
 #include <cstdint>
 #include <iterator>
+#include <limits>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -59,6 +62,56 @@ int ptxTargetKey(std::string_view t)
       ++pos)
     arch = arch * 10 + (t[pos] - '0');
   return arch;
+}
+
+// Write the new indices into a separate buffer. Inserting an extra digit
+// into the input for every .loc would repeatedly move the rest of the PTX.
+template <typename Remap>
+void renumberIndices(std::vector<char> &blob,
+    std::string_view prefix,
+    bool separated,
+    Remap remap)
+{
+  const std::string_view text(blob.data(), blob.size());
+  std::vector<char> result;
+  size_t copied = 0;
+  for (size_t pos = 0; (pos = text.find(prefix, pos)) != text.npos;) {
+    pos += prefix.size();
+    if (separated) {
+      if (pos == text.size()
+          || !std::isspace(static_cast<unsigned char>(text[pos])))
+        continue;
+      while (pos < text.size()
+          && std::isspace(static_cast<unsigned char>(text[pos])))
+        ++pos;
+    }
+    const size_t first = pos;
+    while (pos < text.size() && text[pos] >= '0' && text[pos] <= '9')
+      ++pos;
+    if (first == pos || pos == text.size())
+      continue;
+    unsigned index = 0;
+    const auto parsed =
+        std::from_chars(text.data() + first, text.data() + pos, index);
+    if (parsed.ec != std::errc{})
+      throw std::out_of_range("PTX debug index");
+    const unsigned replacement = remap(index, text[pos]);
+    if (replacement == index)
+      continue;
+    if (result.empty())
+      result.reserve(blob.size());
+    result.insert(result.end(), text.data() + copied, text.data() + first);
+    char digits[std::numeric_limits<unsigned>::digits10 + 1];
+    const auto end =
+        std::to_chars(std::begin(digits), std::end(digits), replacement).ptr;
+    result.insert(result.end(), digits, end);
+    copied = pos;
+  }
+  if (copied) {
+    result.insert(
+        result.end(), text.data() + copied, text.data() + text.size());
+    blob.swap(result);
+  }
 }
 
 } // namespace
@@ -250,115 +303,21 @@ std::vector<char> stitchPTXs(
 
     // Debug-only line-info renumbering (gated: see hasDebugInfo above).
     if (hasDebugInfo) {
-      // Ensure no duplicate info string for debug symbols
-      {
-        static constexpr const auto prefix = "$L__info_string"sv;
-        for (auto it = std::search(
-                 begin(blob), end(blob), cbegin(prefix), cend(prefix));
-            it != end(blob);
-            it = std::search(it, end(blob), cbegin(prefix), cend(prefix))) {
-          it += size(prefix);
-          auto indexEndIt = std::find_if(
-              it, end(blob), [](char c) { return !std::isdigit(c); });
-          if (indexEndIt == end(blob))
-            break;
-
-          auto indexStr = std::string(it, indexEndIt);
-          auto index = std::stoi(indexStr);
-
-          int newIndex;
-          if (*indexEndIt == ':') {
-            newIndex = infoStringBaseIndex++;
-          } else {
-            newIndex = index + infoStringBaseIndex;
-          }
-
-          if (newIndex == index)
-            continue;
-
-          // Replace the index with the new one.
-          auto newIndexStr = std::to_string(newIndex);
-          if (size(newIndexStr) == size(indexStr)) {
-            // Same content, just copy the values
-            // Returned it points after the last copied element.
-            it = std::copy(cbegin(newIndexStr), cend(newIndexStr), it);
-          } else {
-            // Returned it points after the last removed element.
-            // Try and avoid calling erase + insert to move the data only once.
-            assert(size(newIndexStr) > size(indexStr));
-            it = std::copy_n(cbegin(newIndexStr), size(indexStr), it);
-            it = blob.insert(
-                it, cbegin(newIndexStr) + size(indexStr), cend(newIndexStr));
-          }
-        }
+      renumberIndices(
+          blob, "$L__info_string"sv, false, [&](unsigned index, char next) {
+            return next == ':' ? infoStringBaseIndex++
+                               : index + infoStringBaseIndex;
+          });
+      if (fileBaseIndex) {
+        const auto shift = [&](unsigned index, char) {
+          return index + fileBaseIndex;
+        };
+        renumberIndices(blob, " inlined_at"sv, true, shift);
+        renumberIndices(blob, ".loc"sv, true, shift);
       }
-
-      // Ensure no duplicate file ids for debug symbols
-      {
-        static constexpr const auto dotFilePrefix = ".file"sv;
-        static constexpr const auto dotLocPrefix = ".loc"sv;
-        static constexpr const auto inlinedAtPrefix = " inlined_at"sv;
-
-        // That's the slow code path of the stitching... Let's try and minimize
-        // the amount of traversal we need to do. Let's go with 3 linear
-        // traversal, one for each of the prefixes. WARNING: dotFilePrefix needs
-        // to be last, as it is the one that will compute the new file base
-        // index.
-        for (auto dotkword : {inlinedAtPrefix, dotLocPrefix, dotFilePrefix}) {
-          for (auto it = std::search(
-                   begin(blob), end(blob), cbegin(dotkword), cend(dotkword));
-              it != end(blob);
-              it = std::search(
-                  it, end(blob), cbegin(dotkword), cend(dotkword))) {
-            // Eat spaces prior to the actual index
-            it += size(dotkword);
-            if (!std::isspace(*it)) {
-              continue;
-            }
-            while (std::isspace(*it))
-              ++it;
-
-            // And go till the end of the current number
-            auto indexEndIt = it + 1;
-            while (std::isdigit(*indexEndIt))
-              ++indexEndIt;
-
-            if (indexEndIt == end(blob))
-              break;
-
-            auto indexStr = std::string(it, indexEndIt);
-            auto index = std::stoi(indexStr);
-
-            int newIndex;
-            if (dotkword == dotFilePrefix) {
-              newIndex = ++fileBaseIndex; // File indices starts at one, hence
-                                          // the pre-increment.
-            } else {
-              newIndex = index + fileBaseIndex;
-            }
-
-            if (newIndex == index) {
-              continue;
-            }
-
-            // Replace the index with the new one.
-            auto newIndexStr = std::to_string(newIndex);
-            if (size(newIndexStr) == size(indexStr)) {
-              // Same content, just copy the values
-              // Returned it points after the last copied element.
-              it = std::copy(cbegin(newIndexStr), cend(newIndexStr), it);
-            } else {
-              // Returned it points after the last removed element.
-              // Try and avoid calling erase + insert to move the data only
-              // once.
-              assert(size(newIndexStr) > size(indexStr));
-              it = std::copy_n(cbegin(newIndexStr), size(indexStr), it);
-              it = blob.insert(
-                  it, cbegin(newIndexStr) + size(indexStr), cend(newIndexStr));
-            }
-          }
-        }
-      }
+      renumberIndices(blob, ".file"sv, true, [&](unsigned, char) {
+        return ++fileBaseIndex;
+      });
     } // if (hasDebugInfo)
 
     fixedBlobs.push_back(std::move(blob));
