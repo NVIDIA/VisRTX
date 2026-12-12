@@ -18,6 +18,79 @@ void checkTransmission(Scene &s, float expected, float tolerance)
     require(std::abs(image[c] - expected) < tolerance,
         "disjoint volume transmission");
 }
+unsigned fallbackFailures = 0;
+void readinessStatus(const void *user,
+    ANARIDevice d,
+    ANARIObject object,
+    ANARIDataType type,
+    ANARIStatusSeverity severity,
+    ANARIStatusCode code,
+    const char *message)
+{
+  if (severity == ANARI_SEVERITY_ERROR
+      && std::strstr(message, "failed to acquire fallback material"))
+    ++fallbackFailures;
+  Scene::status(user, d, object, type, severity, code, message);
+}
+
+void checkMaterialReadiness(bool missingFallback)
+{
+  Scene s(readinessStatus);
+  anari::release(s.d, s.material);
+  s.material = anari::newObject<anari::Material>(s.d, "mdl");
+  const auto material = s.material;
+  anari::setParameter(s.d, s.mdl, "material", material);
+  anari::unsetParameter(s.d, s.mdl, "value");
+  anari::unsetParameter(s.d, s.mdl, "fieldName");
+  const float extent[6] = {-1, -1, 2, 1, 1, 3};
+  anariSetParameter(s.d, s.mdl, "extent", ANARI_FLOAT32_BOX3, extent);
+  anari::commitParameters(s.d, s.mdl);
+  auto valid = [&] {
+    bool result = false;
+    require(anari::getProperty(s.d, s.mdl, "valid", result, ANARI_WAIT),
+        "volume validity property unavailable");
+    return result;
+  };
+  auto badSource = [&] {
+    s.errors = 0;
+    anari::setParameter(s.d, material, "source", "::missing_volume::bad");
+    anari::commitParameters(s.d, material);
+  };
+  if (missingFallback) {
+    badSource();
+    require(!valid(), "failed first acquire and fallback published a volume");
+    require(fallbackFailures == 1, "did not exercise a failed fallback");
+  } else {
+    require(!valid(), "volume accepted a never-committed MDL material");
+  }
+  require(s.errors && s.message.find("not prepared") != std::string::npos,
+      "unprepared material not diagnosed");
+
+  // Only the material changes: the dependent volume must become usable.
+  s.errors = 0;
+  anari::setParameter(s.d, material, "sourceType", "code");
+  anari::setParameter(s.d, material, "source", R"mdl(mdl 1.7;
+export material main() = material(volume:material_volume(absorption_coefficient:color(.5)));)mdl");
+  anari::commitParameters(s.d, material);
+  require(valid() && !s.errors, "valid source did not prepare the volume");
+  s.mode("interactive");
+  s.select(s.mdl);
+  checkTransmission(s, std::exp(-.5f), .025f);
+
+  anari::unsetParameter(s.d, material, "sourceType");
+  badSource();
+  if (missingFallback) {
+    require(valid() && fallbackFailures == 2,
+        "failed replacement lost the previous prepared binding");
+    checkTransmission(s, std::exp(-.5f), .025f);
+  } else {
+    require(!valid() && !fallbackFailures && s.errors
+            && s.message.find("invalid MDL material source")
+                != std::string::npos,
+        "surface fallback must not mask an invalid volume source");
+  }
+}
+
 void checkMajorantRange()
 {
   Scene s;
@@ -153,9 +226,14 @@ export material main() = material(volume:material_volume(emission_intensity:colo
   anari::release(s.d, field);
 }
 } // namespace
-int main()
+int main(int argc, char **argv)
 {
   try {
+    if (argc == 2 && std::strcmp(argv[1], "--missing-fallback") == 0) {
+      checkMaterialReadiness(true);
+      return 0;
+    }
+    checkMaterialReadiness(false);
     checkMajorantRange();
     {
       Scene procedural;
