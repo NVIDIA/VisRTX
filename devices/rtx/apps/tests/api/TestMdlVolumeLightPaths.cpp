@@ -576,23 +576,37 @@ void containing()
       "preview cannot drop containing source without a complementary traversal");
 }
 } // namespace
-int main()
+int main(int argc, char **argv)
 {
   try {
-    tfWithOffAxisEmitter();
-    attenuatedThinEmitter();
-    reflectedTransferFunction();
-    hdrTransmission();
-    weightedHdrConnection();
-    weightedHdrScatter();
-    matteDirect();
-    visibility("quality");
-    visibility("interactive");
-    unmatched();
-    diffuseModels();
-    weightedHdrPreview();
-    reflections();
-    containing();
+    const std::string group = argc == 2 ? argv[1] : "";
+    require(argc == 1
+            || (argc == 2
+                && (group == "visibility" || group == "transmission"
+                    || group == "diffuse" || group == "reflection")),
+        "usage: TestMdlVolumeLightPaths [visibility|transmission|diffuse|reflection]");
+    if (group.empty() || group == "transmission") {
+      tfWithOffAxisEmitter();
+      attenuatedThinEmitter();
+      hdrTransmission();
+    }
+    if (group.empty() || group == "visibility") {
+      visibility("quality");
+      visibility("interactive");
+      containing();
+    }
+    if (group.empty() || group == "diffuse") {
+      weightedHdrConnection();
+      weightedHdrScatter();
+      matteDirect();
+      unmatched();
+      diffuseModels();
+    }
+    if (group.empty() || group == "reflection") {
+      weightedHdrPreview();
+      reflectedTransferFunction();
+      reflections();
+    }
   } catch (const std::exception &e) {
     fprintf(stderr, "%s\n", e.what());
     return 1;

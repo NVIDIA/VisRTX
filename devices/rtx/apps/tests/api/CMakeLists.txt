@@ -36,7 +36,7 @@ macro(make_test TEST_NAME)
     anari_library_visrtx
     anari::anari_static
   )
-  add_test(NAME ${PROJECT_NAME} COMMAND ${PROJECT_NAME})
+  add_test(NAME ${PROJECT_NAME} COMMAND ${PROJECT_NAME} ${ARGN})
 endmacro()
 
 if (VISRTX_ENABLE_MDL_SUPPORT)
@@ -49,7 +49,10 @@ if (VISRTX_ENABLE_MDL_SUPPORT)
   make_test(TestMdlVolumeSingleScatter)
   make_test(TestMdlVolumeLight)
   make_test(TestMdlVolumeLightDomain)
-  make_test(TestMdlVolumeLightPaths)
+  make_test(TestMdlVolumeLightPaths visibility)
+  add_test(NAME TestMdlVolumeLightPathsTransmission COMMAND TestMdlVolumeLightPaths transmission)
+  add_test(NAME TestMdlVolumeLightPathsDiffuse COMMAND TestMdlVolumeLightPaths diffuse)
+  add_test(NAME TestMdlVolumeLightPathsReflection COMMAND TestMdlVolumeLightPaths reflection)
   if(VISRTX_TEST_VOLUME_LIGHT_MODE STREQUAL "probes")
     target_compile_definitions(TestMdlVolumeLight PRIVATE VISRTX_TRACE_VOLUME_CONNECTIONS)
   endif()
@@ -88,7 +91,9 @@ if (VISRTX_ENABLE_MDL_SUPPORT)
   make_test(TestMdlVolumeResources)
   set_tests_properties(TestMdlVolumeParity TestMdlVolumeEmission TestMdlVolumeContract
     TestMdlVolumePhase TestMdlVolumeSingleScatter TestMdlVolumeLight TestMdlVolumeLightDomain
-    TestMdlVolumeLightPaths TestMdlVolumeFields TestMdlVolumeState TestMdlVolumeUpdates
+    TestMdlVolumeLightPaths TestMdlVolumeLightPathsTransmission
+    TestMdlVolumeLightPathsDiffuse TestMdlVolumeLightPathsReflection
+    TestMdlVolumeFields TestMdlVolumeState TestMdlVolumeUpdates
     TestPhysicalVolumeEquivalence TestMdlVolumeResources
     PROPERTIES TIMEOUT 300)
 endif()

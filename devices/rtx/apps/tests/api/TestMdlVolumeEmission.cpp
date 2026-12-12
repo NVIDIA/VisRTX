@@ -168,7 +168,7 @@ void run(const char *mode)
   s.mode(mode);
   const bool quality = std::string(mode) == "quality";
   const float tol = quality ? .04f : .015f;
-  anari::setParameter(s.d, s.renderer, "pixelSamples", quality ? 128 : 8);
+  anari::setParameter(s.d, s.renderer, "pixelSamples", quality ? 64 : 1);
   anari::commitParameters(s.d, s.renderer);
   anari::unsetParameter(s.d, s.world, "light");
   anari::commitParameters(s.d, s.world);

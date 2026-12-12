@@ -7,14 +7,17 @@
 namespace {
 // Compare opacity spatially as well as in aggregate: shifting the density off
 // axis could preserve the mean transmission but not the silhouette.
-std::array<float, 256> coverage(Scene &s)
+std::array<float, 256> coverage(Scene &s, unsigned tile)
 {
   const auto pixels = anari::map<V4>(s.d, s.frame, "channel.color");
-  require(pixels.data && pixels.width == 16 && pixels.height == 16,
+  const unsigned side = 16 * tile;
+  require(pixels.data && pixels.width == side && pixels.height == side,
       "valid coverage image");
-  std::array<float, 256> alpha;
-  for (size_t i = 0; i < alpha.size(); ++i)
-    alpha[i] = pixels.data[i][3];
+  std::array<float, 256> alpha{};
+  for (unsigned y = 0; y < side; ++y)
+    for (unsigned x = 0; x < side; ++x)
+      alpha[(y / tile) * 16 + x / tile] +=
+          pixels.data[y * side + x][3] / (tile * tile);
   anari::unmap(s.d, s.frame, "channel.color");
   return alpha;
 }
@@ -32,6 +35,13 @@ void compare(const char *cloud)
   constexpr float scale = 4.f, g = .877f;
   const float majorant = scale * density->tree().root().maximum();
   Scene s;
+  // Distribute each original image cell's rays over a tile so more pixels
+  // execute in parallel. Compare transmission on the original 16x16 grid.
+  const unsigned tile = cloud ? 1 : 4;
+  const unsigned side = 16 * tile;
+  anari::setParameter(
+      s.d, s.frame, "size", std::array<unsigned, 2>{side, side});
+  anari::commitParameters(s.d, s.frame);
   auto field = anari::newObject<anari::SpatialField>(s.d, "nanovdb");
   anari::setParameterArray1D(s.d,
       field,
@@ -78,11 +88,10 @@ export material main(uniform float scale=1., uniform float g=0.) = material(
     anari::setParameter(s.d, s.renderer, "maxRayDepth", 4);
     const bool quality = std::string(mode) == "quality";
     for (bool lit : {false, true}) {
-      // Forward-peaked scattering makes the lit Quality sphere the noisy
-      // case. At 8192 spp the measured SD of the native/MDL difference is
-      // about 0.65% of the mean radiance, versus 1.5% at 1024 spp.
-      const int spp =
+      // Keep the larger sample budget for the forward-peaked, lit sphere.
+      const int samplesPerCell =
           cloud ? (quality ? 2048 : 128) : (quality && lit ? 8192 : 1024);
+      const int spp = samplesPerCell / (tile * tile);
       anari::setParameter(s.d, s.renderer, "pixelSamples", spp);
       anari::commitParameters(s.d, s.renderer);
       if (lit)
@@ -90,10 +99,10 @@ export material main(uniform float scale=1., uniform float g=0.) = material(
       else
         anari::unsetParameter(s.d, s.world, "light");
       anari::commitParameters(s.d, s.world);
-      const auto a = s.image(native);
-      const auto nativeCoverage = coverage(s);
-      const auto b = s.image(s.mdl);
-      const auto mdlCoverage = coverage(s);
+      const auto a = s.image(native, side);
+      const auto nativeCoverage = coverage(s, tile);
+      const auto b = s.image(s.mdl, side);
+      const auto mdlCoverage = coverage(s, tile);
       double coverageError = 0.;
       for (size_t i = 0; i < nativeCoverage.size(); ++i)
         coverageError += std::abs(nativeCoverage[i] - mdlCoverage[i]);

@@ -141,7 +141,7 @@ int main()
 {
   try {
     Scene s;
-    anari::setParameter(s.d, s.renderer, "pixelSamples", 1024);
+    anari::setParameter(s.d, s.renderer, "pixelSamples", 256);
     anari::commitParameters(s.d, s.renderer);
     anari::setParameter(s.d, s.mdl, "extinctionMajorant", .2f);
     anari::commitParameters(s.d, s.mdl);

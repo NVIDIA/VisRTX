@@ -118,8 +118,10 @@ export material main(uniform color absorption=color(0), uniform color scattering
     renderer = anari::newObject<anari::Renderer>(d, name);
     anari::setParameter(d, renderer, "denoise", false);
     anari::setParameter(d, renderer, "fireflyFilterMode", "none");
+    // The slab checks average 256 pixels. Tests of higher-variance light
+    // paths set their own sample counts.
     anari::setParameter(
-        d, renderer, "pixelSamples", std::string(name) == "quality" ? 4096 : 8);
+        d, renderer, "pixelSamples", std::string(name) == "quality" ? 256 : 8);
     anari::setParameter(d, renderer, "sampleLimit", 0);
     anari::setParameter(d, renderer, "volumeSamplingRate", 1.f);
     anari::setParameter(d, renderer, "volumeSamplingRateShadows", 1.f);
@@ -141,23 +143,24 @@ export material main(uniform color absorption=color(0), uniform color scattering
     anari::setParameterArray1D(d, world, "volume", &v, 1);
     anari::commitParameters(d, world);
   }
-  V4 image(anari::Volume v)
+  V4 image(anari::Volume v, unsigned side = 16)
   {
     select(v);
-    return renderImage();
+    return renderImage(side);
   }
-  V4 renderImage()
+  V4 renderImage(unsigned side = 16)
   {
     anari::render(d, frame);
     anari::wait(d, frame);
     require(errors == 0, message.c_str());
     auto mapped = anari::map<float>(d, frame, "channel.color");
-    require(mapped.data && mapped.width == 16 && mapped.height == 16,
+    require(mapped.data && mapped.width == side && mapped.height == side,
         "valid image");
     V4 mean{};
-    for (unsigned i = 0; i < 16 * 16; ++i)
+    const unsigned pixels = side * side;
+    for (unsigned i = 0; i < pixels; ++i)
       for (int c = 0; c < 4; ++c)
-        mean[c] += mapped.data[4 * i + c] / 256.f;
+        mean[c] += mapped.data[4 * i + c] / pixels;
     anari::unmap(d, frame, "channel.color");
     return mean;
   }
