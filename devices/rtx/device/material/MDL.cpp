@@ -138,25 +138,27 @@ MDL::MDL(DeviceGlobalState *d) : Material(d) {}
 
 MDL::~MDL()
 {
-  // Release the registry slot syncSource acquired: the source-SWITCH path
-  // releases the previous slot itself and reassigns m_uuid, so releasing the
-  // CURRENT uuid here is exact — no double release. Dropping a slot to zero
-  // refs bumps the registry timestamp, so a surviving renderer rebuilds its
-  // pipeline (leak-free since the releasePipeline fix).
-  auto &mdl = *deviceState()->mdl;
-  // A prefetch started in commitParameters but never collected by finalize
-  // (the material was destroyed mid-flush) still acquired a slot; release it.
-  if (m_pendingAcquire.valid()) {
-    auto pending = collectAcquire(m_pendingAcquire);
-    if (pending.uuid != libmdl::Uuid{})
-      mdl.coordinator.invokeSerial(
-          [&] { mdl.materialRegistry.releaseMaterial(pending.uuid); });
-  }
-  if (m_uuid != libmdl::Uuid{}) {
+  discardPendingAcquire();
+  if (!m_acquiredSourceKey.empty()) {
+    auto &mdl = *deviceState()->mdl;
     mdl.coordinator.invokeSerial(
-        [&] { mdl.materialRegistry.releaseMaterial(m_uuid); });
+        [&] { mdl.materialRegistry.releaseMaterial(m_acquiredSourceKey); });
   }
   clearSamplers();
+}
+
+// Prefetch acquires a source reference even if finalize never adopts it.
+void MDL::discardPendingAcquire()
+{
+  if (m_pendingAcquire.valid()) {
+    auto stale = collectAcquire(m_pendingAcquire);
+    if (!stale.sourceKey.empty()) {
+      auto &mdl = *deviceState()->mdl;
+      mdl.coordinator.invokeSerial(
+          [&] { mdl.materialRegistry.releaseMaterial(stale.sourceKey); });
+    }
+  }
+  m_pendingAcquireKey.clear();
 }
 
 void MDL::clearSamplers()
@@ -189,8 +191,7 @@ std::string sourceKey(const std::string &sourceType,
 
 void MDL::beginAsyncAcquire()
 {
-  m_pendingAcquire = {};
-  m_pendingAcquireKey.clear();
+  discardPendingAcquire();
 
   auto sourceType = getParamString("sourceType", "module");
   auto source = getParamString("source", "::visrtx::default::diffuseWhite");
@@ -254,6 +255,7 @@ void MDL::finalize()
 {
   syncSource();
   syncImplementationIndex();
+  validateArgumentNames();
   syncParameters();
   syncSceneData();
 
@@ -331,8 +333,10 @@ void MDL::syncSource()
 
   // A change to any selection input triggers a full material reload.
   if (source == m_source && sourceType == m_sourceType
-      && materialName == m_materialName)
+      && materialName == m_materialName) {
+    discardPendingAcquire();
     return;
+  }
 
   auto &materialRegistry = deviceState()->mdl->materialRegistry;
   auto &samplerRegistry = deviceState()->mdl->samplerRegistry;
@@ -367,10 +371,7 @@ void MDL::syncSource()
             "MDL::syncSource(): async compile failed for '%s'",
             source.c_str());
     } else {
-      auto stale = collectAcquire(m_pendingAcquire);
-      if (stale.uuid != libmdl::Uuid{})
-        coordinator.invokeSerial(
-            [&] { materialRegistry.releaseMaterial(stale.uuid); });
+      discardPendingAcquire();
     }
     m_pendingAcquire = {};
     m_pendingAcquireKey.clear();
@@ -454,13 +455,11 @@ void MDL::syncSource()
     return;
   }
 
-  // We have successfully loaded a material, release the previous one and
-  // use it instead. Reassign m_uuid immediately after the release so the
-  // destructor's "release exactly the current uuid" invariant never sees a
-  // released-but-still-assigned window.
-  if (m_uuid != libmdl::Uuid{}) {
-    coordinator.invokeSerial([&] { materialRegistry.releaseMaterial(m_uuid); });
-  }
+  // The fallback has its own key, independent of the failed request above.
+  if (!m_acquiredSourceKey.empty())
+    coordinator.invokeSerial(
+        [&] { materialRegistry.releaseMaterial(m_acquiredSourceKey); });
+  m_acquiredSourceKey = std::move(acquired.sourceKey);
   m_uuid = acquired.uuid;
   m_argumentBlockInstance = coordinator.invokeSerial(
       [&] { return materialRegistry.createArgumentBlock(acquired.arguments); });
@@ -494,35 +493,41 @@ void MDL::syncSource()
   }
 }
 
+void MDL::validateArgumentNames()
+{
+  // Parameter names belong to the compiled material, not to each target.
+  if (!m_argumentBlockInstance)
+    return;
+  for (auto param = params_begin(); param != params_end(); ++param) {
+    const auto &name = param->first;
+    if (name == "source"sv || name == "sourceType"sv
+        || name == "materialName"sv) {
+      // Skip these control parameters, they are not part of the argument
+      // block
+      continue;
+    }
+
+    if (name.rfind(SCENE_DATA_PREFIX, 0) == 0)
+      continue;
+
+    if (libmdl::endsWith(name, ".colorspace"sv)) {
+      // Skip colorspace parameters, they are meta parameters for textures
+      continue;
+    }
+
+    if (!m_argumentBlockInstance->hasArgument(name)) {
+      reportMessage(ANARI_SEVERITY_WARNING,
+          "%s is not a valid parameter for an MDL material %s",
+          name.c_str(),
+          m_source.c_str());
+    }
+  }
+}
+
 void MDL::syncParameters()
 {
   if (m_argumentBlockInstance.has_value()) {
     auto &argumentBlockInstance = *m_argumentBlockInstance;
-    for (auto param = params_begin(); param != params_end(); ++param) {
-      const auto &name = param->first;
-      if (name == "source"sv || name == "sourceType"sv
-          || name == "materialName"sv) {
-        // Skip these control parameters, they are not part of the argument
-        // block
-        continue;
-      }
-
-      if (name.rfind(SCENE_DATA_PREFIX, 0) == 0)
-        continue;
-
-      if (libmdl::endsWith(name, ".colorspace"sv)) {
-        // Skip colorspace parameters, they are meta parameters for textures
-        continue;
-      }
-
-      if (argumentBlockInstance.hasArgument(name) == 0) {
-        reportMessage(ANARI_SEVERITY_WARNING,
-            "%s is not a valid parameter for an MDL material %s",
-            name.c_str(),
-            m_source.c_str());
-      }
-    }
-
     for (auto &&[name, type] : argumentBlockInstance.enumerateArguments()) {
       auto sourceParamAny = m_parameterMap.find(name) != m_parameterMap.end()
           ? m_parameterMap[name]

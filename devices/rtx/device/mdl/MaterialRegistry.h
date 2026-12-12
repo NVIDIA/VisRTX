@@ -71,6 +71,7 @@ class MaterialRegistry
     Uuid uuid{};
     libmdl::ArgumentBlockDescriptor arguments;
     libmdl::SceneDataDescriptor sceneData;
+    std::string sourceKey;
   };
 
   MaterialRegistry(libmdl::Core *core);
@@ -99,7 +100,8 @@ class MaterialRegistry
       std::string materialName,
       bool fromCode);
 
-  void releaseMaterial(const Uuid &uuid);
+  // Release the exact source acquired, not just the shared class UUID.
+  void releaseMaterial(const std::string &sourceKey);
 
   // Lifetime high-water mark measured at compileMaterial entry/exit. Used by
   // the serial-execution regression gate, not inferred from pool size.
@@ -220,7 +222,7 @@ class MaterialRegistry
   struct TargetCode
   {
     std::vector<char> ptxBlob;
-    int refCount{};
+    std::size_t sourceCount{}; // distinct live sources sharing this class
     // Extracted at compile time, while the compiled material is alive (it is
     // not retained past compilation); evicted with the slot on release.
     libmdl::EmissionIR emission;
@@ -235,7 +237,12 @@ class MaterialRegistry
   // load-bearing.
   std::vector<TargetCode> m_targetCodes;
 
-  std::unordered_map<std::string, AcquiredMaterial> m_materialNameToUuid;
+  struct SourceEntry
+  {
+    AcquiredMaterial material;
+    std::size_t users{1}; // acquisitions of this exact source key
+  };
+  std::unordered_map<std::string, SourceEntry> m_sources;
   std::unordered_map<libmdl::Uuid, std::size_t, libmdl::UuidHasher>
       m_uuidToIndex;
 
