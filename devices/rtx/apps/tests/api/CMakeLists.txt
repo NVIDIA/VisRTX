@@ -40,7 +40,26 @@ macro(make_test TEST_NAME)
 endmacro()
 
 if (VISRTX_ENABLE_MDL_SUPPORT)
+  add_executable(BenchmarkMdlVolumeFirstUse BenchmarkMdlVolumeFirstUse.cpp)
+  target_link_libraries(BenchmarkMdlVolumeFirstUse PRIVATE anari_library_visrtx anari::anari_static)
   make_test(TestMdlSceneData)
+  make_test(TestMdlVolumeParity)
+  make_test(TestMdlVolumeSingleScatter)
+  make_test(TestMdlVolumeContract)
+  make_test(TestMdlSpatialFieldSampler)
+  set_tests_properties(TestMdlSpatialFieldSampler PROPERTIES TIMEOUT 300)
+  make_test(TestMdlVolumeFields)
+  add_test(NAME TestMdlVolumeAuxiliaryUpload COMMAND TestMdlVolumeFields --auxiliary-upload-failure)
+  set_tests_properties(TestMdlVolumeAuxiliaryUpload PROPERTIES TIMEOUT 300)
+  target_include_directories(TestMdlVolumeFields PRIVATE
+    ${CMAKE_CURRENT_LIST_DIR}/../../../external/nanovdb/include)
+  target_compile_definitions(TestMdlVolumeFields PRIVATE
+    VISRTX_VOLUME_EXAMPLE_PATH="${CMAKE_CURRENT_LIST_DIR}/../../../shaders/visrtx/volume_transfer_function.mdl")
+  make_test(TestMdlVolumeState)
+  make_test(TestMdlVolumeUpdates)
+  set_tests_properties(TestMdlVolumeParity TestMdlVolumeSingleScatter TestMdlVolumeContract
+    TestMdlVolumeFields TestMdlVolumeState TestMdlVolumeUpdates
+    PROPERTIES TIMEOUT 300)
 endif()
 make_test(TestQuadLightShaping)
 make_test(TestQuadLightFocus)
@@ -272,17 +291,19 @@ if (VISRTX_ENABLE_MDL_SUPPORT)
   make_test(TestEmissiveMdlLight)
   make_test(TestEmissionDescriptorPolicy)
   make_test(TestMdlPipelineRebuild)
-  make_test(TestMdlPipelineFailure)
-  # This test substitutes a live PTX blob on the registry's owning thread.
-  # Use the exact private device layout and its matching DSO (as for AreaCDF).
-  target_compile_definitions(TestMdlPipelineFailure PRIVATE
-    $<TARGET_PROPERTY:anari_library_visrtx,COMPILE_DEFINITIONS>)
-  target_include_directories(TestMdlPipelineFailure PRIVATE
-    $<TARGET_PROPERTY:anari_library_visrtx,INCLUDE_DIRECTORIES>)
-  target_link_libraries(TestMdlPipelineFailure PRIVATE
-    CUDA::cudart visrtx::glm nonstd::scope-lite)
-  set_tests_properties(TestMdlPipelineFailure PROPERTIES TIMEOUT 120 ENVIRONMENT
-    "LD_LIBRARY_PATH=$<TARGET_FILE_DIR:anari_library_visrtx>:$ENV{LD_LIBRARY_PATH}")
+  foreach(case TestMdlPipelineFailure TestMdlPipelineFailureVolume)
+    make_test(${case})
+    # This test substitutes a live PTX blob on the registry's owning thread.
+    # Use the exact private device layout and its matching DSO (as for AreaCDF).
+    target_compile_definitions(${case} PRIVATE
+      $<TARGET_PROPERTY:anari_library_visrtx,COMPILE_DEFINITIONS>)
+    target_include_directories(${case} PRIVATE
+      $<TARGET_PROPERTY:anari_library_visrtx,INCLUDE_DIRECTORIES>)
+    target_link_libraries(${case} PRIVATE
+      CUDA::cudart visrtx::glm nonstd::scope-lite)
+    set_tests_properties(${case} PROPERTIES TIMEOUT 120 ENVIRONMENT
+      "LD_LIBRARY_PATH=$<TARGET_FILE_DIR:anari_library_visrtx>:$ENV{LD_LIBRARY_PATH}")
+  endforeach()
   make_test(TestMdlModuleReuse)
   set_tests_properties(TestMdlModuleReuse PROPERTIES TIMEOUT 120)
   add_test(NAME TestMdlModuleReuseSerial COMMAND TestMdlModuleReuse)

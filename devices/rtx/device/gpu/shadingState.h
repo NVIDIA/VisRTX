@@ -159,6 +159,13 @@ struct PhysicallyBasedShadingState
 // https://raytracing-docs.nvidia.com/mdl/api/mi_neuray_example_execution_native.html
 //  and
 //  https://raytracing-docs.nvidia.com/mdl/api/mi_neuray_example_execution_ptx.html
+struct MDLVolumeSceneData
+{
+  const visrtx::MDLVolumeFieldBinding *bindings;
+  uint32_t count;
+  visrtx::vec3 objectPosition;
+};
+
 struct TextureHandler : mi::neuraylib::Texture_handler_base
 {
   const visrtx::FrameGPUData *fd;
@@ -179,6 +186,7 @@ struct TextureHandler : mi::neuraylib::Texture_handler_base
   const visrtx::MDLSceneDataBinding *sceneData;
   unsigned int numSceneData;
   const visrtx::MDLSceneDataFloat *sceneDataFloat;
+  const MDLVolumeSceneData *volumeSceneData;
 };
 
 using ShadingStateMaterial = mi::neuraylib::Shading_state_material;

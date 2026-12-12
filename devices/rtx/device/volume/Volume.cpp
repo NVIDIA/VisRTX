@@ -34,6 +34,9 @@
 #include "Principled.h"
 #include "TransferFunction1D.h"
 #include "UnknownVolume.h"
+#ifdef USE_MDL
+#include "MDLVolume.h"
+#endif
 
 namespace visrtx {
 
@@ -92,6 +95,10 @@ Volume *Volume::createInstance(std::string_view subtype, DeviceGlobalState *d)
     return new TransferFunction1D(d);
   else if (subtype == "principled")
     return new Principled(d);
+#ifdef USE_MDL
+  else if (subtype == "mdl")
+    return new MDLVolume(d);
+#endif
   else
     return new UnknownVolume(subtype, d);
 }

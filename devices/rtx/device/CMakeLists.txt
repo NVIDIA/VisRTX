@@ -219,6 +219,7 @@ set(SOURCES
   volume/TransferFunction1D.cpp
   volume/UnknownVolume.cpp
   volume/Volume.cpp
+  $<$<BOOL:${VISRTX_ENABLE_MDL_SUPPORT}>:volume/MDLVolume.cpp>
 
   world/Group.cpp
   world/Instance.cpp
@@ -242,6 +243,10 @@ set(SOURCES
 )
 
 if(VISRTX_ENABLE_MDL_SUPPORT)
+  if(VISRTX_BUILD_TESTS)
+    set_property(SOURCE volume/MDLVolume.cpp APPEND PROPERTY COMPILE_DEFINITIONS
+      VISRTX_TEST_MDL_AUXILIARY_UPLOAD)
+  endif()
   set_source_files_properties(
     material/Material.cpp
     PROPERTIES COMPILE_DEFINITIONS $<$<BOOL:${VISRTX_USE_MDL_FOR_PHYSICALLY_BASED}>:USE_MDL_FOR_PHYSICALLY_BASED>

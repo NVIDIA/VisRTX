@@ -375,7 +375,10 @@ struct ResidualFlight
 // Whichever fires first is the next event; both branches use the local σ_t at
 // the event point for albedo/extinction. Degenerates to pure delta tracking
 // when σ_c = 0 (sharp TF) and to closed-form analytic flight when σ_r = 0.
-template <typename State, typename Field, typename Medium>
+template <bool SkipMissingFieldSamples = true,
+    typename State,
+    typename Field,
+    typename Medium>
 VISRTX_DEVICE float woodcockSampleDistance(ScreenSample &ss,
     const VolumeHit &hit,
     State &samplerState,
@@ -432,7 +435,7 @@ VISRTX_DEVICE float woodcockSampleDistance(ScreenSample &ss,
         const float t = walk.t;
         const vec3 p = entry + objRay.dir * t;
         const float s = sampleValue(samplerState, field, p);
-        if (glm::isnan(s))
+        if (SkipMissingFieldSamples && glm::isnan(s))
           continue;
 
         typename Medium::Sample co;
@@ -457,7 +460,7 @@ VISRTX_DEVICE float woodcockSampleDistance(ScreenSample &ss,
     if (!didScatter && t_control < cellLength) {
       const vec3 p = entry + objRay.dir * t_control;
       const float s = sampleValue(samplerState, field, p);
-      if (!glm::isnan(s)) {
+      if (!SkipMissingFieldSamples || !glm::isnan(s)) {
         typename Medium::Sample co;
         if (!medium.classify(p, s, co))
           return scatterT;
@@ -488,7 +491,10 @@ VISRTX_DEVICE float woodcockSampleDistance(ScreenSample &ss,
 // σ_r_maj = σ_maj - σ_c, accumulating attenuation *= (1 - σ_r / σ_r_maj) per
 // candidate. Tighter than plain ratio tracking when σ_c > 0; degenerates to
 // plain ratio tracking when σ_c = 0.
-template <typename State, typename Field, typename Medium>
+template <bool SkipMissingFieldSamples = true,
+    typename State,
+    typename Field,
+    typename Medium>
 VISRTX_DEVICE void woodcockRatioTrackTransmittance(ScreenSample &ss,
     const VolumeHit &hit,
     State &samplerState,
@@ -537,7 +543,7 @@ VISRTX_DEVICE void woodcockRatioTrackTransmittance(ScreenSample &ss,
 
         const vec3 p = entry + objRay.dir * walk.t;
         const float s = sampleValue(samplerState, field, p);
-        if (glm::isnan(s))
+        if (SkipMissingFieldSamples && glm::isnan(s))
           continue;
 
         typename Medium::Sample co;
@@ -627,7 +633,10 @@ struct ScatterPositionGuide
 // this is deterministic emission-absorption ray marching: the macrocell
 // `maxOpacity` is used only as an empty-cell flag, never as a majorant for
 // null-collision sampling.
-template <typename State, typename Field, typename Medium>
+template <bool SkipMissingFieldSamples = true,
+    typename State,
+    typename Field,
+    typename Medium>
 VISRTX_DEVICE float latticeRayMarchVolume(ScreenSample &ss,
     const VolumeHit &hit,
     State &samplerState,
@@ -714,7 +723,7 @@ VISRTX_DEVICE float latticeRayMarchVolume(ScreenSample &ss,
       const vec3 p = objRay.org + objRay.dir * nextSampleT;
 
       const float s = sampleValue(samplerState, field, p);
-      if (!glm::isnan(s)) {
+      if (!SkipMissingFieldSamples || !glm::isnan(s)) {
         typename Medium::Sample co;
         if (!medium.classify(p, s, co))
           goto finishMarch;

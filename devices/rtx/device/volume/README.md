@@ -65,7 +65,7 @@ sparse medium, guiding can turn a vacuum sample (no visibility work) into
 an actual shadow query. Compare convergence at equal time as well as equal
 sample count.
 
-For principled media, Quality and Interactive/default interpret
+For both principled and MDL media, Quality and Interactive/default interpret
 `ambientColor * ambientRadiance` as constant incident radiance from infinity,
 like an equal uniform, camera-invisible HDRI. It is not a backdrop or a
 medium emission coefficient, adds nothing in a pure absorber, and does not
@@ -73,7 +73,7 @@ change extinction or alpha. At a scattering vertex the light is sampled on
 the full sphere, weighted by the phase function and shadowed by surfaces and
 intervening media. No surface cosine or ambient occlusion is applied there.
 
-Quality traces the phase continuation and
+For both principled and MDL media, Quality traces the phase continuation and
 its light connection from the collision itself, without a world-space offset.
 A finite connection includes extinction up to the sampled light position,
 not beyond it. A mesh light does not shadow its sampled primitive, but a
@@ -136,3 +136,160 @@ cell entry. A positive FP32 flight can be smaller than one spacing of the
 accumulated FP32 distance. If FP32 addition would lose the entire flight,
 both distance sampling and shadow ratio tracking switch to an upward-rounded
 FP64 sum for the rest of that cell rather than discarding the candidate.
+
+# Experimental MDL volumes
+
+MDL-enabled builds accept the directly requested `mdl` Volume subtype. This is
+an experimental subset, not a complete advertised MDL volume extension. The
+built-in `transferFunction1D` subtype and its transport remain unchanged.
+`shaders/visrtx/volume_transfer_function.mdl` shows how a scalar field can drive
+scattering albedo and extinction. Unlike TF1D display color, this albedo only
+produces radiance when the medium is lit.
+
+## Inputs and supported scene
+
+- `material`: a same-device `mdl` Material.
+- Field-backed domain: `value` is the primary same-device scalar Spatial Field
+  and `fieldName` names its varying float scene-data lookup. The primary field
+  alone supplies bounds, ROI, marching step, and first-hit gradient; `extent`
+  and `stepSize` overrides are not supported.
+- Optional `sceneData.<name>` parameters on a field-backed Volume bind more
+  same-device scalar Spatial Fields. Names are case-sensitive, nonempty, and
+  distinct from `fieldName`. For example, set `fieldName = "density"` and
+  `sceneData.temperature = temperatureField`, then use
+  `scene::data_lookup_float("density", 0.0)` and
+  `scene::data_lookup_float("temperature", 0.0)` in the same MDL material.
+  All bound fields probe the same world-space point using the Volume instance’s
+  transform and each field’s own grid mapping. Auxiliary fields never change
+  the primary domain. Missing, out-of-ROI, or nonfinite auxiliary samples use
+  the lookup's fallback and report false to `scene::data_isvalid`. Only varying
+  scalar lookups read auxiliary fields; uniform and vector lookups do not.
+- Procedural domain: omit `value` and provide `extent`, a finite object-space
+  `ANARI_FLOAT32_BOX3` with positive side lengths. No `fieldName` is required and
+  no scalar is bound. `stepSize` optionally sets a finite positive object-space
+  marching step; the default is the shortest side of the extent divided by 128.
+- `extinctionMajorant`: a finite nonnegative float bounding total extinction per
+  world distance at every position, parameter/resource state and animation time.
+  The supported range is [0, 2^102], inclusive, the same tracking limit as
+  native principled extinction. Larger rates can flush a sampled FP32 flight
+  to zero; the volume is invalid until recommitted with a supported majorant.
+
+Both domain types use the same instance transforms and segment traversal.
+Separated MDL/TF1D domains and multiple instances need no special admission
+policy. Overlapping-medium composition is not newly supported. `visible=false`
+removes a volume from all traversal. Quality and interactive/default are the
+intended propagation modes; no MDL-specific World or Renderer gate is added.
+
+The application must provide a conservative majorant. Local guards stop a
+segment on an observed violation; they do not prove conservativeness or report
+GPU errors to the host. A zero majorant skips evaluation under the application's
+vacuum guarantee.
+
+## Filtered lookups at an explicit position
+
+Bind a [`spatialField` sampler](../../README.md#visrtx_sampler_spatial_field)
+to an MDL `uniform texture_3d` parameter using the ordinary ANARI sampler
+binding. The sampler's `field` can be distinct from the Volume's `value` and
+need not share its grid. For example:
+
+```mdl
+float3 p = state::transform_point(state::coordinate_internal,
+    state::coordinate_object, state::position());
+float v = tex::lookup_float(fieldTexture, p + float3(0.1, 0.0, 0.0));
+```
+
+Filtered 3D lookups take unnormalized object-space positions. The sampler
+applies its input and output transforms as usual and inherits the Spatial
+Field's filter. A probe outside the field bounds or ROI, or a nonfinite
+sample, contributes a raw scalar zero. Field-backed resources do not
+implement texture wrapping, cropping, animated frames, integer texel or
+resolution queries. Ordinary image textures keep their existing semantics.
+This is independent of `scene::data_lookup_float()`, which still supplies
+named field values at the current evaluation point. The application still
+has to provide a majorant that bounds the resulting extinction, even if the
+shader reads fields away from that point.
+
+## Material properties
+
+MDL evaluates RGB absorption and scattering coefficients. Each must be finite
+and nonnegative; their sum must be achromatic. For scalar total extinction
+`sigma_t`, RGB albedo is `sigma_s / sigma_t`; zero extinction is vacuum. A relative
+spread of at most `4*FLT_EPSILON` times the largest channel total is accepted as
+FP32 authoring roundoff. The largest channel total supplies scalar extinction;
+there is no absolute tolerance at tiny densities and no grayscale averaging of
+unsupported chromatic media. Bound checks retain an error-free sum residual so
+rounding cannot conceal an observed majorant violation. When authoring separate
+absorption and scattering expressions, bound their *evaluated* channel sums,
+not just their algebraic sum. The bundled transfer-function example caps the
+very top of its density ramp four FP32 epsilons below one so that setting the
+majorant equal to `extinction_scale` works even at saturation.
+
+MDL volumes use isotropic scattering. The authored absorption and scattering
+coefficients are evaluated; the VDF, including directional bias, is ignored.
+Nonzero or nonfinite `volume.emission_intensity` remains unsupported: constants
+are diagnosed when possible and varying expressions are checked at each sample.
+Surface emission is independent.
+
+## Propagation and callable boundary
+
+MDL surface and volume callables occupy independent SBT sections after the fixed
+callables. Sparse implementation IDs remain stable in each section; the Renderer
+publishes its volume-section base with the launch data after any pipeline rebuild.
+A Material may provide both roles without coupling their strides or resource tables.
+
+Three material-specific SBT roles each own the complete segment loop:
+
+- `SampleDistance`: quality free-flight sampling, returning RGB albedo and scalar
+  extinction at an accepted collision. Existing quality lighting and isotropic
+  multiple-scattering continuation consume this result.
+- `RatioTrackTransmittance`: quality shadow tracking.
+- `RayMarchVolume`: interactive/default extinction and single-scattering preview, plus
+  opacity-only marching for their shadow rays.
+
+Native volumes and MDL instantiate the same marching/tracking templates with their
+existing typed field samplers. TF1D keeps its macrocell opacity bounds; MDL uses
+a single-cell view with the application majorant and does not read TF-specific
+opacity data. Sampler selection and initialization happen once per segment.
+Generated MDL initialization/coefficient expressions are local symbol calls in
+the stitched volume module, not individual SBT entries. MDL state is initialized
+at every evaluated point. Built-in field values are sampled locally; custom field
+hooks may still require their existing nested callables.
+
+Interactive/default use the same single-scattering estimator as `principled`: a
+physical light illuminates a sample in the medium, accounting for both surface
+visibility and volume transmittance. Without scene lights, these volumes only
+attenuate the background. Scattering albedo contributes to the albedo AOV, not
+to emitted radiance. Renderer primary/shadow sampling rates and the transformed
+ray length determine the lattice spacing. A field gradient, when available,
+supplies first-hit normals.
+
+## State, resources and safeguards
+
+The volume target code owns its initializer, argument block, resource/string
+indices and state-usage validation separately from surface code. Supported state
+includes world-space position, Instance transforms, animation time, Volume ID,
+zero normals and one meter per scene unit. Surface texture coordinates/tangents,
+motion, direction and other unsupported dependencies are rejected. Explicit-
+coordinate texture lookups and ordinary argument/resource edits are supported.
+
+**MDL coordinates:** VisRTX uses the SDK's world-space internal convention for
+both surfaces and volumes. `state::position()` is the world-space shading point.
+To anchor a pattern to an instance, use
+`state::transform_point(state::coordinate_internal, state::coordinate_object, state::position())`.
+Volume traversal and field sampling still use object space. Both roles use the
+same loaded module; surface and volume target code and argument blocks remain
+separate, and volume target code is generated only on first use.
+
+The field binding belongs to the Volume, not its shared Material. A varying float
+lookup returns the raw interpolated scalar. `data_isvalid` indicates binding
+presence. The current sample is exposed through the generic varying-float
+scene-data binding. Unbound, wrong-type and uniform requests use their authored
+fallbacks, just as other scene-data inputs do. Evaluated field values must be
+finite even if MDL ignores them.
+
+Ordinary object finalization reports invalid material/field/parameter inputs;
+invalid volumes are filtered by the existing volume path. Device guards stop a segment on invalid inputs or nonadvancing
+steps to avoid invalid arithmetic and nontermination. Images from unsupported
+shader inputs are not guaranteed correct. There is no new GPU error-reporting,
+frame-failure publication, accumulation-recovery or callback policy; existing
+Frame behavior is unchanged.

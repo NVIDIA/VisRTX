@@ -32,6 +32,7 @@
 #pragma once
 
 #include <cstdint>
+#include "gpu_decl.h"
 
 namespace visrtx {
 
@@ -48,6 +49,15 @@ enum class SurfaceShaderEntryPoints
   EvaluateNormal,
   EvalBsdf,
   EvaluatePdf,
+  Count
+};
+
+// Whole-segment operations, not individual generated MDL expressions.
+enum class VolumeShaderEntryPoints
+{
+  SampleDistance,
+  RatioTrackTransmittance,
+  RayMarchVolume,
   Count
 };
 
@@ -110,5 +120,28 @@ enum class SbtCallableEntryPoints : uint32_t
   Last = SpatialFieldSamplerCustom
       + int(SpatialFieldSamplerEntryPoints::CustomCount),
 };
+
+VISRTX_HOST_DEVICE constexpr uint32_t mdlSurfaceCallableIndex(
+    uint32_t implementation, SurfaceShaderEntryPoints entry)
+{
+  return implementation == ~0u ? ~0u
+                               : uint32_t(SbtCallableEntryPoints::Last)
+          + implementation * uint32_t(SurfaceShaderEntryPoints::Count)
+          + uint32_t(entry);
+}
+VISRTX_HOST_DEVICE constexpr uint32_t mdlVolumeCallableBase(
+    uint32_t implementationSlots)
+{
+  return uint32_t(SbtCallableEntryPoints::Last)
+      + implementationSlots * uint32_t(SurfaceShaderEntryPoints::Count);
+}
+VISRTX_HOST_DEVICE constexpr uint32_t mdlVolumeCallableIndex(
+    uint32_t base, uint32_t implementation, VolumeShaderEntryPoints entry)
+{
+  return base == ~0u || implementation == ~0u
+      ? ~0u
+      : base + implementation * uint32_t(VolumeShaderEntryPoints::Count)
+          + uint32_t(entry);
+}
 
 } // namespace visrtx

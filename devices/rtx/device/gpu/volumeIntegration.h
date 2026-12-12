@@ -60,6 +60,23 @@ VISRTX_DEVICE const SpatialFieldGPUData &getSpatialFieldData(
   return frameData.registry.fields[idx];
 }
 
+VISRTX_DEVICE uint32_t volumeCallableIndex(
+    const ScreenSample &ss, const VolumeHit &hit, VolumeShaderEntryPoints entry)
+{
+  if (hit.volume->type == VolumeType::MDL) {
+    const auto &material =
+        ss.frameData->registry.materials[hit.volume->data.mdl.material];
+    return mdlVolumeCallableIndex(
+        ss.frameData->renderer.mdlVolumeCallableBaseIndex,
+        material.materialData.mdl.implementationIndex,
+        entry);
+  }
+  const auto &field =
+      getSpatialFieldData(*ss.frameData, hit.volume->field);
+  // The three field-family transport roles have the same ordering.
+  return uint32_t(field.samplerCallableIndex) + uint32_t(entry);
+}
+
 // ---------------------------------------------------------------------------
 // Per-segment dispatch wrappers. Resolve sampler callable base offset,
 // invoke per-variant Woodcock body. One direct-call amortised over the
@@ -72,10 +89,8 @@ VISRTX_DEVICE float sampleDistanceVolume(ScreenSample &ss,
     bool &didScatter,
     vec3 *normal = nullptr)
 {
-  const auto &field =
-      getSpatialFieldData(*ss.frameData, hit.volume->field);
-  return optixDirectCall<float>(uint32_t(field.samplerCallableIndex)
-          + uint32_t(SpatialFieldSamplerEntryPoints::SampleDistance),
+  return optixDirectCall<float>(
+      volumeCallableIndex(ss, hit, VolumeShaderEntryPoints::SampleDistance),
       &ss,
       &hit,
       &albedo,
@@ -86,10 +101,8 @@ VISRTX_DEVICE float sampleDistanceVolume(ScreenSample &ss,
 VISRTX_DEVICE void ratioTrackTransmittanceVolume(
     ScreenSample &ss, const VolumeHit &hit, vec3 &attenuation)
 {
-  const auto &field =
-      getSpatialFieldData(*ss.frameData, hit.volume->field);
-  optixDirectCall<void>(uint32_t(field.samplerCallableIndex)
-          + uint32_t(SpatialFieldSamplerEntryPoints::RatioTrackTransmittance),
+  optixDirectCall<void>(
+      volumeCallableIndex(ss, hit, VolumeShaderEntryPoints::RatioTrackTransmittance),
       &ss,
       &hit,
       &attenuation);
@@ -98,9 +111,8 @@ VISRTX_DEVICE void ratioTrackTransmittanceVolume(
 VISRTX_DEVICE float rayMarchVolume(
     ScreenSample &ss, const VolumeHit &hit, VolumeMarch &march)
 {
-  const auto &field = getSpatialFieldData(*ss.frameData, hit.volume->field);
-  return optixDirectCall<float>(uint32_t(field.samplerCallableIndex)
-          + uint32_t(SpatialFieldSamplerEntryPoints::RayMarchVolume),
+  return optixDirectCall<float>(
+      volumeCallableIndex(ss, hit, VolumeShaderEntryPoints::RayMarchVolume),
       &ss, &hit, &march);
 }
 
