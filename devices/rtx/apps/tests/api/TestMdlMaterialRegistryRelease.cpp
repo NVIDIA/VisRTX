@@ -268,6 +268,28 @@ int main()
   renderWorld(makeWorld(device, {}));
   ok = expectCount(queryCount(device), baseline, "after mdl-free world") && ok;
 
+  // A failed selection acquires the fallback's key, not the key that
+  // failed. Switching to a valid selection must release that exact acquire.
+  auto retry = anari::newObject<anari::Material>(device, "mdl");
+  anari::setParameter(device, retry, "sourceType", "code");
+  anari::setParameter(device, retry, "source", mdlSource(7));
+  anari::setParameter(device, retry, "materialName", "missing");
+  anari::commitParameters(device, retry);
+  ok = expectCount(queryCount(device), baseline + 1, "with fallback") && ok;
+  uint64_t fallbackCode = 0, retryCode = 0;
+  ok = anari::getProperty(
+           device, device, "mdlPtxFingerprint", fallbackCode, ANARI_WAIT)
+      && ok;
+  anari::setParameter(device, retry, "materialName", "emissive");
+  anari::commitParameters(device, retry);
+  ok = expectCount(queryCount(device), baseline + 1, "after replacing fallback")
+      && ok;
+  ok = anari::getProperty(
+           device, device, "mdlPtxFingerprint", retryCode, ANARI_WAIT)
+      && retryCode != fallbackCode && ok;
+  anari::release(device, retry);
+  ok = expectCount(queryCount(device), baseline, "after releasing retry") && ok;
+
   anari::release(device, frame);
   anari::release(device, device);
 

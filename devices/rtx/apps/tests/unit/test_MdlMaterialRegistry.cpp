@@ -47,6 +47,46 @@ void writeFile(const fs::path &path, const std::string &contents)
   check(bool(file), "cannot write test fixture");
 }
 
+void testLayoutLifetime()
+{
+  Core core;
+  const std::string code = R"mdl(mdl 1.6; import ::df::*;
+export material main(uniform color tint=color(0.2)) = material(
+    surface: material_surface(scattering: df::diffuse_reflection_bsdf(tint)));
+)mdl";
+  auto tx = make_handle(core.createTransaction());
+  auto abort = nonstd::make_scope_exit([&] { tx->abort(); });
+  auto module = make_handle(core.loadModuleFromString(
+      visrtx::libmdl::makeInlineModuleName(code), code, tx.get()));
+  check(bool(module), "failed to load layout fixture");
+  auto def =
+      make_handle(core.getFunctionDefinition(module.get(), "main", tx.get()));
+  auto m = make_handle(core.getCompiledMaterial(def.get()));
+  check(bool(m), "failed to compile layout fixture");
+
+  auto target = make_handle(core.getPtxTargetCode(m.get(), tx.get()));
+  check(bool(target), "missing surface target");
+
+  // Creating and dropping a source descriptor must give back its SDK layout
+  // reference. Compare to the same getter without a descriptor, not an
+  // assumption about how many references the SDK itself holds.
+  const auto *layout = target->get_argument_block_layout(0);
+  check(layout != nullptr, "expected captured argument layout");
+  const auto baseline = layout->release();
+  {
+    visrtx::libmdl::ArgumentBlockDescriptor desc(
+        &core, m.get(), target.get(), {});
+    layout = desc.m_argumentBlockLayout.get();
+    layout->retain(); // observe the last release after the descriptor is gone
+  }
+  const auto remaining = layout->release();
+  std::printf("released layout refs: SDK baseline %u, after descriptor %u\n",
+      baseline,
+      remaining);
+  check(remaining == baseline,
+      "source descriptor leaked an SDK layout reference");
+}
+
 void testSnapshot(MaterialRegistry &registry, TaskExecutor &coordinator)
 {
   auto acquire = [&](int value) {
@@ -57,7 +97,7 @@ void testSnapshot(MaterialRegistry &registry, TaskExecutor &coordinator)
     return result;
   };
   auto release = [&](const auto &material) {
-    coordinator.invokeSerial([&] { registry.releaseMaterial(material.uuid); });
+    coordinator.invokeSerial([&] { registry.releaseMaterial(material.sourceKey); });
   };
   auto snapshot = [&] {
     return coordinator.invokeSerial([&] { return registry.ptxSnapshot(); });
@@ -99,11 +139,11 @@ void testSnapshot(MaterialRegistry &registry, TaskExecutor &coordinator)
   // Keep reading an old snapshot while the coordinator clears the live slots.
   auto clear = coordinator.submit([&registry,
                                       &coordinator,
-                                      secondUuid = second.uuid,
-                                      replacementUuid = replacement.uuid] {
+                                      secondKey = second.sourceKey,
+                                      replacementKey = replacement.sourceKey] {
     coordinator.invokeSerial([&] {
-      registry.releaseMaterial(secondUuid);
-      registry.releaseMaterial(replacementUuid);
+      registry.releaseMaterial(secondKey);
+      registry.releaseMaterial(replacementKey);
     });
   });
   check(captured.blobs == savedBytes, "snapshot changed during release");
@@ -137,8 +177,44 @@ void testModuleReuseFixture(
     check(!snapshot.blobs.at(a).empty(), "reuse fixture PTX is empty");
     check(snapshot.blobs.at(a) == snapshot.blobs.at(b),
         "reuse fixture needs identical PTX");
-    registry.releaseMaterial(first.uuid);
-    registry.releaseMaterial(second.uuid);
+    registry.releaseMaterial(first.sourceKey);
+    registry.releaseMaterial(second.sourceKey);
+  });
+}
+
+void testSourceLifetime(MaterialRegistry &registry, TaskExecutor &coordinator)
+{
+  auto acquire = [&](bool alias) {
+    return registry.acquireMaterialAsync(coordinator,
+        source(2) + (alias ? "\n// alias" : ""), "test", true).get();
+  };
+  auto first = acquire(false);
+  auto sibling = acquire(true);
+  check(first.uuid != Uuid{} && first.uuid == sibling.uuid,
+      "aliases must share a compiled surface class");
+  auto before = coordinator.invokeSerial([&] {
+    auto snapshot = registry.ptxSnapshot();
+    registry.releaseMaterial(first.sourceKey);
+    return snapshot;
+  });
+  auto again = acquire(false);
+  auto duplicate = acquire(true);
+  // Keep the original descriptor alive in 'first': a fresh binding must not
+  // point at its retired target, while the still-live sibling must be reused.
+  check(again.arguments.m_targetCode != first.arguments.m_targetCode,
+      "last exact-source release retained the retired binding");
+  check(duplicate.arguments.m_targetCode == sibling.arguments.m_targetCode,
+      "exact-source cache miss for the surviving alias");
+  coordinator.invokeSerial([&] {
+    registry.releaseMaterial(duplicate.sourceKey);
+    registry.releaseMaterial(again.sourceKey);
+    auto live = registry.ptxSnapshot();
+    check(live.timestamp == before.timestamp && live.blobs == before.blobs,
+        "exact-source churn invalidated live sibling PTX");
+    registry.releaseMaterial(sibling.sourceKey);
+    check(registry.numRegisteredMaterials() == 0
+            && registry.getLastUpdateTime() > before.timestamp,
+        "last source release did not retire the class");
   });
 }
 
@@ -225,8 +301,8 @@ export material test() = material(surface: material_surface(
   check(mdle.uuid != Uuid{}, "MDLE acquire failed");
   coordinator.invokeSerial([&] {
     for (const auto &material : acquired)
-      registry.releaseMaterial(material.uuid);
-    registry.releaseMaterial(mdle.uuid);
+      registry.releaseMaterial(material.sourceKey);
+    registry.releaseMaterial(mdle.sourceKey);
   });
   check(coordinator.invokeSerial([&] {
     return registry.numRegisteredMaterials();
@@ -247,9 +323,11 @@ int main()
     fs::remove_all(root, ignored);
   });
   try {
+    testLayoutLifetime();
     Core core;
     MaterialRegistry registry(&core);
     TaskExecutor coordinator(4);
+    testSourceLifetime(registry, coordinator);
     testSnapshot(registry, coordinator);
     testModuleReuseFixture(registry, coordinator);
     testSources(core, registry, coordinator, root);

@@ -103,19 +103,15 @@ MaterialRegistry::~MaterialRegistry()
 std::optional<MaterialRegistry::AcquiredMaterial>
 MaterialRegistry::reuseCompiledMaterial(const std::string &fullMaterialName)
 {
-  auto uuidIt = m_materialNameToUuid.find(fullMaterialName);
-  if (uuidIt == cend(m_materialNameToUuid))
-    return std::nullopt;
-
-  auto indexIt = m_uuidToIndex.find(uuidIt->second.uuid);
-  if (indexIt == cend(m_uuidToIndex))
+  auto it = m_sources.find(fullMaterialName);
+  if (it == m_sources.end())
     return std::nullopt;
 
   m_core->logMessage(mi::base::MESSAGE_SEVERITY_DEBUG,
       "Reusing compiled material {}",
       fullMaterialName);
-  m_targetCodes[indexIt->second].refCount++;
-  return uuidIt->second;
+  ++it->second.users;
+  return it->second.material;
 }
 
 std::uint32_t MaterialRegistry::maxConcurrentCompiles() const
@@ -390,53 +386,42 @@ MaterialRegistry::compileMaterial(const std::string &moduleDbName,
 MaterialRegistry::AcquiredMaterial MaterialRegistry::insertCompiled(
     const std::string &fullMaterialName, CompileProduct product)
 {
-  // Reuse an existing slot for the same compiled hash: a different name (or a
-  // concurrent duplicate compile) mapping to the same content shares one slot.
-  if (auto it = m_uuidToIndex.find(product.uuid);
-      it != std::cend(m_uuidToIndex)) {
-    auto &target = m_targetCodes[it->second];
-    ++target.refCount;
-    return AcquiredMaterial{
-        product.uuid, product.argBlockDescriptor, target.sceneData};
+  // Two workers may have missed the name cache before either published.
+  // Both callers own a reference to the same canonical source binding.
+  if (auto cached = reuseCompiledMaterial(fullMaterialName))
+    return *cached;
+
+  auto index = m_uuidToIndex.find(product.uuid);
+  if (index == m_uuidToIndex.end()) {
+    // Slots are sparse callable offsets. Reuse a hole; never shift siblings.
+    auto slot = std::find_if(m_targetCodes.begin(),
+        m_targetCodes.end(),
+        [](const auto &v) { return v.sourceCount == 0; });
+    if (slot == m_targetCodes.end())
+      slot = m_targetCodes.emplace(slot);
+    slot->ptxBlob = std::move(product.ptxBlob);
+    slot->emission = std::move(product.emission);
+    slot->sceneData = std::move(product.sceneData);
+    index =
+        m_uuidToIndex.emplace(product.uuid, slot - m_targetCodes.begin()).first;
+    m_lastUpdateTS = libmdl::newTimeStamp();
+    m_core->logMessage(mi::base::MESSAGE_SEVERITY_DEBUG,
+        "Acquired material {} with uuid {:04x}-{:04x}-{:04x}-{:04x}",
+        fullMaterialName,
+        product.uuid.m_id1,
+        product.uuid.m_id2,
+        product.uuid.m_id3,
+        product.uuid.m_id4);
   }
 
-  // Find an empty slot if possible. Slots are assigned here on the coordinator
-  // thread as each worker's compile completes, so slot indices follow
-  // compile-completion order (not submission order) and are not stable across
-  // runs. That is fine: every consumer looks a material up by uuid via
-  // getMaterialImplementationIndex, and the PTX fingerprint XORs slots so it is
-  // order-independent.
-  auto targetIt = std::find_if(std::begin(m_targetCodes),
-      std::end(m_targetCodes),
-      [](const auto &v) { return v.refCount == 0; });
-
-  if (targetIt == std::end(m_targetCodes)) {
-    targetIt = m_targetCodes.insert(
-        std::end(m_targetCodes), {std::move(product.ptxBlob), 1});
-  } else {
-    targetIt->ptxBlob = std::move(product.ptxBlob);
-    targetIt->refCount = 1;
-  }
-  targetIt->emission = std::move(product.emission);
-  targetIt->sceneData = std::move(product.sceneData);
-
-  auto targetIndex = std::distance(std::begin(m_targetCodes), targetIt);
-
-  m_uuidToIndex.insert({product.uuid, targetIndex});
-  const AcquiredMaterial acquired{
-      product.uuid, product.argBlockDescriptor, targetIt->sceneData};
-  m_materialNameToUuid.insert({fullMaterialName, acquired});
-
-  m_lastUpdateTS = libmdl::newTimeStamp();
-
-  m_core->logMessage(mi::base::MESSAGE_SEVERITY_DEBUG,
-      "Acquired material {} with uuid {:04x}-{:04x}-{:04x}-{:04x}",
-      fullMaterialName,
-      product.uuid.m_id1,
-      product.uuid.m_id2,
-      product.uuid.m_id3,
-      product.uuid.m_id4);
-  return acquired;
+  auto &slot = m_targetCodes[index->second];
+  ++slot.sourceCount;
+  auto &source = m_sources[fullMaterialName];
+  source.material = {product.uuid,
+      std::move(product.argBlockDescriptor),
+      slot.sceneData,
+      fullMaterialName};
+  return source.material;
 }
 
 std::future<MaterialRegistry::AcquiredMaterial>
@@ -485,44 +470,39 @@ MaterialRegistry::createArgumentBlock(
   return result;
 }
 
-void MaterialRegistry::releaseMaterial(const Uuid &uuid)
+void MaterialRegistry::releaseMaterial(const std::string &sourceKey)
 {
-  if (auto it = m_uuidToIndex.find(uuid); it != std::end(m_uuidToIndex)) {
-    m_core->logMessage(mi::base::MESSAGE_SEVERITY_DEBUG,
-        "Releasing material with uuid {:04x}-{:04x}-{:04x}-{:04x}",
-        uuid.m_id1,
-        uuid.m_id2,
-        uuid.m_id3,
-        uuid.m_id4);
-    if (--m_targetCodes[it->second].refCount == 0) {
-      m_core->logMessage(mi::base::MESSAGE_SEVERITY_INFO,
-          "Destroying material with uuid {:04x}-{:04x}-{:04x}-{:04x}",
-          uuid.m_id1,
-          uuid.m_id2,
-          uuid.m_id3,
-          uuid.m_id4);
-      m_targetCodes[it->second] = {};
-      m_uuidToIndex.erase(it);
-      // Prune the name cache with the slot: a stale name entry pins the
-      // descriptor (MDL-SDK handles included) forever under distinct-source
-      // churn, and its insert() would silently no-op if the same name later
-      // resolved to a different content hash.
-      for (auto nameIt = std::begin(m_materialNameToUuid);
-          nameIt != std::end(m_materialNameToUuid);) {
-        if (nameIt->second.uuid == uuid)
-          nameIt = m_materialNameToUuid.erase(nameIt);
-        else
-          ++nameIt;
-      }
-      m_lastUpdateTS = libmdl::newTimeStamp();
-    }
-  } else {
+  auto source = m_sources.find(sourceKey);
+  if (source == m_sources.end()) {
     m_core->logMessage(mi::base::MESSAGE_SEVERITY_ERROR,
-        "Cannot release material with UUID {:04x}-{:04x}-{:04x}-{:04x}",
+        "Cannot release unknown MDL material source {}",
+        sourceKey);
+    return;
+  }
+  const auto uuid = source->second.material.uuid;
+  m_core->logMessage(mi::base::MESSAGE_SEVERITY_DEBUG,
+      "Releasing material with uuid {:04x}-{:04x}-{:04x}-{:04x}",
+      uuid.m_id1,
+      uuid.m_id2,
+      uuid.m_id3,
+      uuid.m_id4);
+  if (--source->second.users)
+    return;
+
+  const auto index = m_uuidToIndex.find(uuid);
+  m_sources.erase(
+      source); // release this source's arguments and resource tables
+  auto &slot = m_targetCodes[index->second];
+  if (--slot.sourceCount == 0) {
+    m_core->logMessage(mi::base::MESSAGE_SEVERITY_INFO,
+        "Destroying material with uuid {:04x}-{:04x}-{:04x}-{:04x}",
         uuid.m_id1,
         uuid.m_id2,
         uuid.m_id3,
         uuid.m_id4);
+    slot = {};
+    m_uuidToIndex.erase(index);
+    m_lastUpdateTS = libmdl::newTimeStamp();
   }
 }
 

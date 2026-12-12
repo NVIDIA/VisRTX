@@ -31,8 +31,7 @@ ArgumentBlockDescriptor::ArgumentBlockDescriptor(libmdl::Core *core,
     std::uint32_t argumentBlockIndex)
     : m_targetCode(targetCode, mi::base::DUP_INTERFACE),
       m_argumentBlockLayout(
-          targetCode->get_argument_block_layout(argumentBlockIndex),
-          mi::base::DUP_INTERFACE),
+          targetCode->get_argument_block_layout(argumentBlockIndex)),
       m_argumentBlock(targetCode->get_argument_block(argumentBlockIndex)),
       m_defaultAndBodyTextureDescriptors(defaultAndBodyTextureDescs)
 {

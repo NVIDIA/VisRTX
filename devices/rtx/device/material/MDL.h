@@ -109,6 +109,8 @@ struct MDL : public Material
   std::map<std::string, helium::AnariAny> m_parameterMap;
 
   void clearSamplers();
+  void discardPendingAcquire();
+  void validateArgumentNames();
 
   std::optional<mdl::SceneDataInstance> m_sceneDataInstance;
   DeviceBuffer m_sceneDataBuffer;
@@ -131,6 +133,8 @@ struct MDL : public Material
   };
   std::vector<SamplerDesc> m_samplers;
 
+  // Successful registry key, including a fallback, until release.
+  std::string m_acquiredSourceKey;
   libmdl::Uuid m_uuid{};
   mdl::MaterialRegistry::ImplementationIndex m_implementationIndex{};
   std::optional<libmdl::ArgumentBlockInstance> m_argumentBlockInstance;
