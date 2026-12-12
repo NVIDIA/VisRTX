@@ -30,8 +30,6 @@
  */
 
 #include "Renderer.h"
-// helium
-#include <helium/utility/TimeStamp.h>
 
 // specific renderers
 #include "Debug.h"
@@ -43,6 +41,9 @@
 
 #include "gpu/gpu_decl.h"
 #include "gpu/shadingState.h"
+#ifdef USE_MDL
+#include "mdl/MdlCallablePrograms.h"
+#endif
 #include "utility/AnariTypeHelpers.h"
 
 // std
@@ -432,14 +433,15 @@ static libmdl::TimeStamp mdlLibraryUpdateTime(DeviceGlobalState *state)
 
 OptixPipeline Renderer::pipeline()
 {
-#ifndef USE_MDL
-  if (!m_pipeline)
-#else
-  if (!m_pipeline
-      || (deviceState()->mdl
-          && (mdlLibraryUpdateTime(deviceState())
-              > m_lastMDLMaterialLibraryUpdateCheck)))
+  bool needsBuild = !m_pipeline;
+#ifdef USE_MDL
+  if (deviceState()->mdl) {
+    const auto version = mdlLibraryUpdateTime(deviceState());
+    needsBuild = m_pipeline ? version != m_mdlPipelineVersion
+                            : version != m_failedMdlModuleVersion;
+  }
 #endif
+  if (needsBuild)
     initOptixPipeline();
 
   return m_pipeline;
@@ -447,13 +449,9 @@ OptixPipeline Renderer::pipeline()
 
 const OptixShaderBindingTable *Renderer::sbt()
 {
-  // pipeline() owns version checks. Both accessors are arguments to the same
-  // optixLaunch: a registry update during a build must not make this accessor
-  // destroy the pipeline handle that the other accessor just returned. The
-  // address of m_sbt stays stable if pipeline() is evaluated second instead.
-  if (!m_pipeline)
-    initOptixPipeline();
-
+  // Frame requests the SBT only after pipeline() succeeds. Never rebuild here:
+  // the SBT must belong to the handle already selected for this launch.
+  assert(m_pipeline);
   return &m_sbt;
 }
 
@@ -709,9 +707,10 @@ void Renderer::initOptixPipeline()
   }
 
   // Callables
+  constexpr auto FIXED_CALLABLES_COUNT = size_t(SbtCallableEntryPoints::Last);
+  std::vector<size_t> mdlRecordGroups;
   {
     // Reserve space for fixed shaders + samplers before MDL
-    constexpr auto FIXED_CALLABLES_COUNT = int(SbtCallableEntryPoints::Last);
     std::vector<OptixProgramGroupDesc> callableDescs(FIXED_CALLABLES_COUNT);
 
     // Fixed material shaders: Matte, PhysicallyBased
@@ -1156,80 +1155,39 @@ void Renderer::initOptixPipeline()
             });
       }
 
-      // Phase 2: assemble the SBT in material order.
-      for (std::size_t i = 0; i < ptxBlobs.size(); ++i) {
-        OptixModule module = {};
-        if (builds[i].valid()) {
-          auto build = builds[i].get();
-          modules[i] = build.module;
-          if (build.module)
-            m_mdlModules.push_back(build.module);
-          if (build.result != OPTIX_SUCCESS)
-            reportMessage(ANARI_SEVERITY_ERROR,
-                "optixModuleCreate failed for an MDL material: %s",
-                build.log.c_str());
-        }
-        module = modules[representatives[i]];
-
-        // A null module (empty blob or failed create) falls back to the
-        // empty-slot placeholders instead of a dead handle the release path
-        // would destroy.
-        if (!module) {
-          for (auto j = 0; j < int(SurfaceShaderEntryPoints::Count); j++) {
-            callableDescs.push_back({});
-          }
+      // Collect every outstanding build before failing: other workers may
+      // already own modules. A failed live module is not an unused SBT slot.
+      bool buildFailed = false;
+      for (std::size_t i = 0; i < builds.size(); ++i) {
+        if (!builds[i].valid())
           continue;
+        auto build = builds[i].get();
+        if (build.module)
+          m_mdlModules.push_back(build.module);
+        if (build.result != OPTIX_SUCCESS || !build.module) {
+          buildFailed = true;
+          reportMessage(ANARI_SEVERITY_ERROR,
+              "optixModuleCreate failed for an MDL material: %s",
+              build.log.c_str());
+        } else {
+          modules[i] = build.module;
         }
-        OptixProgramGroupDesc callableDesc = {};
-        callableDesc.kind = OPTIX_PROGRAM_GROUP_KIND_CALLABLES;
-        callableDesc.callables.moduleDC = module;
-        const auto mdlBaseOffset = callableDescs.size();
-
-        callableDesc.callables.entryFunctionNameDC = "__direct_callable__init";
-        callableDescs.push_back(callableDesc);
-
-        callableDesc.callables.entryFunctionNameDC =
-            "__direct_callable__nextRay";
-        callableDescs.push_back(callableDesc);
-
-        callableDesc.callables.entryFunctionNameDC =
-            "__direct_callable__evaluateTint";
-        callableDescs.push_back(callableDesc);
-
-        callableDesc.callables.entryFunctionNameDC =
-            "__direct_callable__evaluateOpacity";
-        callableDescs.push_back(callableDesc);
-
-        callableDesc.callables.entryFunctionNameDC =
-            "__direct_callable__evaluateEmission";
-        callableDescs.push_back(callableDesc);
-
-        callableDesc.callables.entryFunctionNameDC =
-            "__direct_callable__evaluateTransmission";
-        callableDescs.push_back(callableDesc);
-
-        callableDesc.callables.entryFunctionNameDC =
-            "__direct_callable__evaluateNormal";
-        callableDescs.push_back(callableDesc);
-
-        callableDesc.callables.entryFunctionNameDC =
-            "__direct_callable__evalBsdf";
-        callableDescs.push_back(callableDesc);
-
-        callableDesc.callables.entryFunctionNameDC =
-            "__direct_callable__evaluatePdf";
-        callableDescs.push_back(callableDesc);
-
-        // The pushes above are positional: slot N of this block must be the
-        // callable SurfaceShaderEntryPoints(N) names. Renaming an entry point
-        // without moving its push is otherwise silent -- the wrong callable
-        // sits at the right index and the material simply misbehaves.
-        assert(callableDescs.size() - mdlBaseOffset
-            == size_t(SurfaceShaderEntryPoints::Count));
+      }
+      if (buildFailed) {
+        releasePipeline();
+        // Remember the failed snapshot, not a newer update that may have
+        // arrived during the build. Never dispatch through its missing slot.
+        m_failedMdlModuleVersion = snapshot.timestamp;
+        return;
       }
 
-      // Do not mark changes made during the build as already incorporated.
-      m_lastMDLMaterialLibraryUpdateCheck = snapshot.timestamp;
+      // Phase 2: preserve the sparse SBT order without submitting empty
+      // descriptors or adding placeholder handles to the ownership list.
+      for (const auto representative : representatives)
+        appendMdlSurfaceCallables(
+            callableDescs, mdlRecordGroups, modules[representative]);
+
+      m_mdlPipelineVersion = snapshot.timestamp;
     }
 #endif // defined(USE_MDL)
 
@@ -1338,11 +1296,14 @@ void Renderer::initOptixPipeline()
     m_sbt.hitgroupRecordStrideInBytes = sizeof(HitgroupRecord);
     m_sbt.hitgroupRecordCount = hitgroupRecords.size();
 
-    std::vector<MaterialRecord> materialRecords;
-    for (auto &mpg : m_materialPGs) {
-      MaterialRecord rec;
-      OPTIX_CHECK(optixSbtRecordPackHeader(mpg, &rec));
-      materialRecords.push_back(rec);
+    std::vector<MaterialRecord> materialRecords(
+        FIXED_CALLABLES_COUNT + mdlRecordGroups.size());
+    for (size_t i = 0; i < materialRecords.size(); ++i) {
+      const auto group = i < FIXED_CALLABLES_COUNT
+          ? i
+          : mdlRecordGroups[i - FIXED_CALLABLES_COUNT];
+      OPTIX_CHECK(
+          optixSbtRecordPackHeader(m_materialPGs[group], &materialRecords[i]));
     }
 
     m_materialRecordsBuffer.upload(materialRecords);
@@ -1371,6 +1332,9 @@ OptixPipelineCompileOptions makeVisRTXOptixPipelineCompileOptions()
 
 void Renderer::releasePipeline()
 {
+#ifdef USE_MDL
+  m_failedMdlModuleVersion.reset();
+#endif
   // Reverse creation order: pipeline, then the program groups it linked, then
   // the modules the callables were built from.
   if (m_pipeline) {
