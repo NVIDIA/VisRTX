@@ -4,6 +4,8 @@
 namespace {
 void qualityScatterResponse(Scene &s)
 {
+  // Multiple scattering has higher variance than slab coverage and shadows.
+  anari::setParameter(s.d, s.renderer, "pixelSamples", 2048);
   s.coefficients(V3{}, V3{1, 1, 1});
   anari::unsetParameter(s.d, s.world, "light");
   anari::commitParameters(s.d, s.world);
@@ -97,12 +99,19 @@ export material main(uniform color absorption=color(0), uniform color scattering
   anari::setParameter(s.d, s.tf, "color", V3{1, 0, 0});
   anari::setParameter(s.d, s.tf, "opacity", 1.f - std::exp(-.5f));
   anari::commitParameters(s.d, s.tf);
-  for (const char *mode : {"interactive", "quality"}) {
+  auto shadowRenderer = [&](const char *mode) {
     s.mode(mode);
-    s.coefficients(V3{0, 0, 0}, V3{0, 0, 0});
+    anari::setParameter(s.d,
+        s.renderer,
+        "pixelSamples",
+        std::string(mode) == "quality" ? 64 : 8);
     // Direct shadows only: an indirect surface bounce can collect TF color.
     anari::setParameter(s.d, s.renderer, "maxRayDepth", 1);
     anari::commitParameters(s.d, s.renderer);
+  };
+  for (const char *mode : {"interactive", "quality"}) {
+    shadowRenderer(mode);
+    s.coefficients(V3{0, 0, 0}, V3{0, 0, 0});
     const auto clear = s.image(s.mdl);
     s.coefficients(V3{.5f, .5f, .5f}, V3{0, 0, 0});
     const auto medium = s.image(s.mdl);
@@ -133,9 +142,7 @@ export material main(uniform color absorption=color(0), uniform color scattering
   anari::setParameterArray1D(s.d, s.world, "light", &light, 1);
   anari::commitParameters(s.d, s.world);
   for (const char *mode : {"interactive", "quality"}) {
-    s.mode(mode);
-    anari::setParameter(s.d, s.renderer, "maxRayDepth", 1);
-    anari::commitParameters(s.d, s.renderer);
+    shadowRenderer(mode);
     s.coefficients(V3{0, 0, 0}, V3{0, 0, 0});
     const auto clear = s.image(s.mdl);
     s.coefficients(V3{.5f, .5f, .5f}, V3{0, 0, 0});

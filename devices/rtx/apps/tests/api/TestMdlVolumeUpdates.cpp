@@ -14,7 +14,7 @@ void surfaceVolumeSbtChurn(Scene &s, float expected)
   auto other = anari::newObject<anari::Renderer>(s.d, "quality");
   anari::setParameter(s.d, other, "denoise", false);
   anari::setParameter(s.d, other, "fireflyFilterMode", "none");
-  anari::setParameter(s.d, other, "pixelSamples", 4096);
+  anari::setParameter(s.d, other, "pixelSamples", 256);
   anari::setParameter(s.d, other, "sampleLimit", 0);
   anari::setParameter(s.d, other, "ambientRadiance", 0.f);
   anari::commitParameters(s.d, other);
