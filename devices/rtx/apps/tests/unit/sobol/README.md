@@ -45,6 +45,10 @@ reservations. Distinct dimensions or keys do not prove independence. Ambient
 and HDRI cosine terms can intentionally use the same direction at a vertex;
 that correlates their estimates but does not by itself establish biased MIS.
 The 32-bit depth-key mixer does not promise collision-free arbitrary tuples.
+Before FastOwen, the vertex key and dimension salt are XORed and then passed
+through the seed finalizer. XOR alone ties the leading sample bits together
+across dimensions at ordinal zero, leaving half the radius–angle quadrants
+empty across pixels.
 
 `sobolUInt` evaluates the binary index directly, not a Gray-code iterator index.
 The float conversion is exactly `(scrambled >> 8) * 2^-24`: a 24-bit grid in
@@ -95,7 +99,7 @@ CUDA-toolkit-free.
 
 | Test | Observable contract |
 | --- | --- |
-| `rtx::Sobol`, `rtx::SobolCUDA` | Independent direction recurrence, integer/grid vectors, dyadic 1D strata, seed vectors, Halton rational reference, host/device behavior |
+| `rtx::Sobol`, `rtx::SobolCUDA` | Independent direction recurrence, integer/grid vectors, dyadic 1D strata, sample-zero quadrant coverage, seed vectors, Halton rational reference, host/device behavior |
 | `rtx::SobolTableHeader` | Offline complete-header byte identity, including notices and guard |
 | `rtx::SobolReferencePublication` | Validation, input-read and staging failures preserve existing fixtures |
 | `rtx::SamplerContractsAssert`, `rtx::SamplerContractsNDEBUG` | Complete valid/invalid overlay matrix, exact PCG state and host SIGABRT |

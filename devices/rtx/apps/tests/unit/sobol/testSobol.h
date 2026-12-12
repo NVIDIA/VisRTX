@@ -112,12 +112,15 @@ VISRTX_HOST_DEVICE Output evaluate(Input in)
   const auto vertexKey =
       visrtx::owenBounceSeed(pixelKey, in.bounce, in.transparency);
   const auto raw = visrtx::sobolUInt(in.index, in.dimension);
-  const auto dimSeed = vertexKey ^ (0x9e3779b9u * (in.dimension + 1u));
+  // The raw FastOwen fixture supplies its seed independently of the shared
+  // transport seed policy, which is checked by the pixel/depth fixture.
+  const auto rawFixtureSeed =
+      vertexKey ^ (0x9e3779b9u * (in.dimension + 1u));
   return {pixelKey,
       vertexKey,
       raw,
       visrtx::reverseBits32(raw),
-      visrtx::owenScramble(raw, dimSeed),
+      visrtx::owenScramble(raw, rawFixtureSeed),
       visrtx::owenSobol(in.index, in.dimension, vertexKey),
       visrtx::sobolFloat(in.index),
       visrtx::owenSobolHemi(in.index, vertexKey),
@@ -321,9 +324,35 @@ static void checkSeedVectors(std::vector<Input> &inputs)
   std::cout << count << " fixed pixel/depth sampler vectors pass\n";
 }
 
+static void checkFirstSampleQuadrants()
+{
+  constexpr uint32_t tileSize = 64;
+  // The radius/angle pair and other adjacent transport pairs must explore
+  // the full unit square across pixels even at a fixed sample ordinal.
+  for (uint32_t dim = 0; dim < 12; dim += 2) {
+    unsigned counts[4]{};
+    for (uint32_t y = 0; y < tileSize; ++y) {
+      for (uint32_t x = 0; x < tileSize; ++x) {
+        const uint32_t seed = visrtx::owenPixelSeed(x, y);
+        const unsigned u = visrtx::owenSobol(0, dim, seed) >= 0.5f;
+        const unsigned v = visrtx::owenSobol(0, dim + 1, seed) >= 0.5f;
+        ++counts[2 * u + v];
+      }
+    }
+    for (unsigned count : counts) {
+      require(count >= tileSize * tileSize / 5
+              && count <= tileSize * tileSize * 3 / 10,
+          "sample-zero quadrant imbalance for dimensions " + std::to_string(dim)
+              + " and " + std::to_string(dim + 1) + ": "
+              + std::to_string(count));
+    }
+  }
+}
+
 inline int run()
 try {
   checkPixelKeys();
+  checkFirstSampleQuadrants();
   // Direct endpoints exercise production conversion, not accidental samples.
   require(visrtx::sobolFloat(0) == 0.f && visrtx::sobolFloat(0xffu) == 0.f
           && visrtx::sobolFloat(0x100u) == 0x1p-24f
@@ -375,8 +404,9 @@ try {
     require(actual.scrambled == scrambled, "FastOwen integer vector");
     // All integers <= 2^24-1 are exactly representable as float; scaling by
     // a power of two is exact. Float expectations are separate from scramble.
-    require(sameFloat(actual.sample, std::ldexp(float(grid), -24)),
-        "float grid vector");
+    require(sameFloat(visrtx::sobolFloat(actual.scrambled),
+                std::ldexp(float(grid), -24)),
+        "raw FastOwen float grid vector");
     require(actual.sample >= 0 && actual.sample < 1
             && std::ldexp(actual.sample, 24)
                 == std::floor(std::ldexp(actual.sample, 24)),
