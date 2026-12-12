@@ -526,6 +526,8 @@ struct MaterialGPUData
   // constant 1.0, transmission constant 0.0, no opacity/transmission
   // sampler. Shadow anyhit short-circuits via optixTerminateRay.
   bool isFullyOpaque{false};
+  // The compiled surface BSDF root is exactly diffuse_reflection_bsdf.
+  bool matchedMdlDiffuse{false};
 
   // Emission is a nonzero constant (not attribute/sampler bound). The NEE
   // sampler fast-path uses it to bake the radiance instead of evaluating the
@@ -927,6 +929,12 @@ struct LightProxyGPUData
 
 // World //
 
+struct VolumeEmitterGPUData
+{
+  uint32_t instance, domain; // world TLAS record and local GAS SBT index
+  double worldVolume;
+};
+
 struct WorldGPUData
 {
   const InstanceSurfaceGPUData *surfaceInstances;
@@ -935,6 +943,9 @@ struct WorldGPUData
 
   const InstanceVolumeGPUData *volumeInstances;
   size_t numVolumeInstances;
+  const VolumeEmitterGPUData *volumeEmitters;
+  size_t numVolumeEmitters;
+  bool hasTraversalOwnedVolumeSource;
   OptixTraversableHandle volumesTraversable;
 
   const InstanceLightGPUData *lightInstances;

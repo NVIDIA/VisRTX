@@ -34,36 +34,14 @@ function for direct lighting and continuation. Set the scalar float
 `anisotropy` to favor forward (positive) or backward (negative) scattering.
 Zero (default) is isotropic. Values in [-1,1] are limited to ±0.98 to keep
 the lobe finite; nonfinite or out-of-range inputs fall back to isotropic.
-Forward follows photon propagation: for directions pointing from the vertex
-to the camera and to the light, the phase cosine is `dot(toCamera, -toLight)`.
-Quality samples the same phase reciprocally around the camera path’s incident
-ray for continuation.
-
 Interactive previews single scattering: per visible interval it selects one
-position guided by the camera march and one light (including ambient and hidden
-HDRIs). The connection includes surface visibility and volume attenuation up
-to the sampled light position. Camera attenuation uses the same jittered bins
-as the opacity march. Reduce discretization error in varying density with
+position guided by the camera march and one light (including ambient, hidden
+HDRIs or a registered MDL volume emitter). The connection includes surface
+visibility and volume attenuation up to the sampled light position. Camera
+attenuation uses the same jittered bins as the opacity march. Reduce discretization error in varying density with
 `volumeSamplingRate` and `volumeSamplingRateShadows`; accumulating camera
 samples reduces sampling noise. Scattering albedo is never displayed as
 emission. There is no transfer texture, unit distance or material dependency.
-
-For direct single scattering, the callable proposes one point per clipped
-physical-medium interval of length `L`, independent of the number of march
-steps. A streaming reservoir picks a jittered bin with mass
-`T_before * (1 - exp(-sigma_bin * bin_length))`. Within that bin, the
-guided proposal samples a truncated exponential. It mixes this proposal
-with 1/8 uniform sampling on the **whole** interval (uniform only if there
-is no guide mass). Thus even structure missed by the lattice has support.
-Once the march is opaque the guide stops growing, but a uniform tail
-sample still integrates its full camera prefix. This reuses the camera
-march, not an extra field traversal. The callable evaluates `sigma_s` and
-phase bias at the actual point, and returns `T_camera * sigma_s / p_position`,
-with both mixture densities evaluated there. Camera transmission includes
-earlier intervals and the marched prefix up to the selected point. In a
-sparse medium, guiding can turn a vacuum sample (no visibility work) into
-an actual shadow query. Compare convergence at equal time as well as equal
-sample count.
 
 For both principled and MDL media, Quality and Interactive/default interpret
 `ambientColor * ambientRadiance` as constant incident radiance from infinity,
@@ -72,42 +50,6 @@ medium emission coefficient, adds nothing in a pure absorber, and does not
 change extinction or alpha. At a scattering vertex the light is sampled on
 the full sphere, weighted by the phase function and shadowed by surfaces and
 intervening media. No surface cosine or ambient occlusion is applied there.
-
-For both principled and MDL media, Quality traces the phase continuation and
-its light connection from the collision itself, without a world-space offset.
-A finite connection includes extinction up to the sampled light position,
-not beyond it. A mesh light does not shadow its sampled primitive, but a
-separate primitive immediately in front of it still blocks the connection.
-Directional and environment shadows traverse to scene exit.
-
-For incident light, both renderers choose between ambient and World light
-instances (half each if both exist).
-Ambient has conditional density `1/(4π)`. At a medium vertex the physical
-light proposal mixes a power pick (15/16) with a uniform instance pick
-(1/16); if all pick powers are zero it is entirely uniform. Even a dim
-instance on a CDF plateau has support. The PDF includes the uniform mass
-and the actual fraction of 32-bit draws in the selected power bin. These
-are alternative ways to select **one** light, not two light connections;
-surface light sampling and its MIS weights are unchanged.
-A physical light contributes
-`T_camera * sigma_s * phase * Li * visibility / (p_position * p_pick * p_light)`
-to the preview, with unit conditional mass for delta lights. HDRI picks
-mix importance-sampled and uniform texels to cover filtered radiance even in
-texels with zero pick mass. As with surface lighting, scaled analytic area
-lights inherit the approximation described in `gpu/lightGeometry.h`. One logical
-connection checks surface visibility and medium transmittance separately;
-shadow paths evaluate extinction only. Progressive accumulation reduces sampling
-noise, not finite march-step or early-termination bias.
-
-The shared march can track transmittance separately from coverage. Each
-interval integrates optical depth and multiplies incoming `T` by `exp(-tau)`.
-For example, `1 - exp(-20)` rounds to one in FP32, but `exp(-20)` still
-transmits an order-one signal from a source of intensity `exp(20)`. TF steps
-use their unit-distance alpha (so alpha one is fully opaque), not the finite
-extinction ceiling used for stochastic tracking. Interactive carries this separate
-track on camera paths in volume scenes and on connections from a medium to a
-light. Quality preserves positive ratio-tracked transmission along these
-connections as well. Surface lighting keeps its existing shadow early-outs.
 
 Tracking requires a conservative upper bound on extinction (a majorant).
 Built-in voxel range kernels skip nonfinite values when computing extrema;
@@ -131,17 +73,11 @@ the bounds are corrected. Invalid parameters, unavailable bounds, or a scaled
 maximum extinction above 2^102 also exclude the volume. Above that limit a
 single-precision free-flight step can flush to zero.
 
-Quality sums residual free flights in world-ray units relative to the current
-cell entry. A positive FP32 flight can be smaller than one spacing of the
-accumulated FP32 distance. If FP32 addition would lose the entire flight,
-both distance sampling and shadow ratio tracking switch to an upward-rounded
-FP64 sum for the rest of that cell rather than discarding the candidate.
-
 # Experimental MDL volumes
 
 MDL-enabled builds accept the directly requested `mdl` Volume subtype. This is
 an experimental subset, not a complete advertised MDL volume extension. The
-built-in `transferFunction1D` subtype and its transport remain unchanged.
+built-in `transferFunction1D` and `principled` subtypes do not require MDL.
 `shaders/visrtx/volume_transfer_function.mdl` shows how a scalar field can drive
 scattering albedo and extinction. Unlike TF1D display color, this albedo only
 produces radiance when the medium is lit.
@@ -179,6 +115,13 @@ Separated MDL/TF1D domains and multiple instances need no special admission
 policy. Overlapping-medium composition is not newly supported. `visible=false`
 removes a volume from all traversal. Quality and interactive/default are the
 intended propagation modes; no MDL-specific World or Renderer gate is added.
+
+For both principled and MDL media, Quality traces the phase continuation and
+its light connection from the collision itself, without a world-space offset.
+A finite connection includes extinction up to the sampled light position,
+not beyond it. A mesh light does not shadow its sampled primitive, but a
+separate primitive immediately in front of it still blocks the connection.
+Directional and environment shadows traverse to scene exit.
 
 The application must provide a conservative majorant. Local guards stop a
 segment on an observed violation; they do not prove conservativeness or report
@@ -267,29 +210,145 @@ Three material-specific SBT roles each own the complete segment loop:
   collision or exit. One uniform point along that flight contributes `D*j`;
   survival already accounts for transmittance. The renderer adds this term
   times incoming throughput before handling a collision, next interval or
-  surface, including on reflected and scattered rays.
+  surface, except on paths owned by direct volume sampling (below).
 - `RatioTrackTransmittance`: quality shadow tracking.
 - `RayMarchVolume`: interactive/default extinction and single-scattering preview, plus
   opacity-only marching for their shadow rays.
+
+A fourth MDL-only role, `PointEmission`, evaluates the same medium state,
+field, coefficient validation and source at a proposed position. It does not
+intersect the world or initialize a surface shader.
 
 Native volumes and MDL instantiate the same marching/tracking templates with their
 existing typed field samplers. TF1D keeps its macrocell opacity bounds; MDL uses
 a single-cell view with the application majorant and does not read TF-specific
 opacity data. Sampler selection and initialization happen once per segment.
+Quality sums residual free flights in world-ray units relative to the current
+cell entry. A positive FP32 flight can be smaller than one spacing of the
+accumulated FP32 distance. If FP32 addition would lose the entire flight,
+both distance sampling and shadow ratio tracking switch to an upward-rounded
+FP64 sum for the rest of that cell rather than discarding the candidate.
 Generated MDL initialization/coefficient expressions are local symbol calls in
 the stitched volume module, not individual SBT entries. MDL state is initialized
 at every evaluated point. Built-in field values are sampled locally; custom field
 hooks may still require their existing nested callables.
 
-Interactive/default use the same single-scattering estimator as `principled`: a
-physical light illuminates a sample in the medium, accounting for both surface
-visibility and volume transmittance. Each clipped camera bin of world length `h`
-adds `T*j*(-expm1(-sigma_t*h))/sigma_t` (limit `T*j*h` at zero extinction).
-Emission does not create first-hit metadata or alpha coverage; shadows
-evaluate extinction only. Scattering albedo contributes to the albedo AOV, not
-to emitted radiance. Renderer primary/shadow sampling rates and the transformed
-ray length determine the lattice spacing. A field gradient, when available,
-supplies first-hit normals.
+For MDL, Interactive/default march clipped world-length steps `h`, adding
+`T*j*(-expm1(-sigma_t*h))/sigma_t` with incoming transmittance `T` (limit
+`T*j*h` at zero extinction). The field or procedural step, sampling rate and
+transformed ray direction determine the spacing. Source radiance itself gives no alpha coverage, first-hit depth, ID
+or normal; only extinction can do that. The field gradient supplies first-hit
+normals. Opacity-weighted scattering albedo remains a separate albedo AOV.
+
+Interactive carries a separate transmittance on camera paths in volume scenes,
+reflections of volume emitters, and bounded connections to those emitters.
+Each marched interval integrates optical depth and multiplies the incoming
+`T` by `exp(-tau)`; intervening cutouts retain
+only their uncovered fraction on volume-light connections and reflections.
+For example, `1 - exp(-20)` rounds to one in FP32, but `exp(-20)` still
+transmits an order-one signal from a source of intensity `exp(20)`. Neither
+rounded coverage nor a fixed opacity threshold ends these radiance paths.
+TF steps use their unit-distance alpha (so alpha one is fully opaque), not
+the finite extinction ceiling used for stochastic tracking. Interactive and Quality preserve
+positive volume transmission on medium-to-light connections. Shadows from
+surfaces to ordinary lights retain their coverage and early-outs.
+
+For direct single scattering, the callable proposes one point per clipped
+physical-medium interval of length `L`, independent of the number of march
+steps. A streaming reservoir picks a jittered bin with mass
+`T_before * (1 - exp(-sigma_bin * bin_length))`. Within that bin, the
+guided proposal samples a truncated exponential. It mixes this proposal
+with 1/8 uniform sampling on the **whole** interval (uniform only if there
+is no guide mass). Thus even structure missed by the lattice has support.
+Once the march is opaque the guide stops growing, but a uniform tail
+sample still integrates its full camera prefix. This reuses the camera
+march, not an extra field traversal. The callable evaluates `sigma_s` and
+phase bias at the actual point, and returns `T_camera * sigma_s / p_position`,
+with both mixture densities evaluated there. Camera transmission includes
+earlier intervals and the marched prefix up to the selected point. In a
+sparse medium, guiding can turn a vacuum sample (no visibility work) into
+an actual shadow query. Compare convergence at equal time as well as equal
+sample count.
+
+Ray generation picks either a registered volume emitter or an incident light
+(half probability each if both exist). For incident light, both renderers
+choose between ambient and World light instances (half each if both exist).
+Ambient has conditional density `1/(4π)`. At a medium vertex the physical
+light proposal mixes a power pick (15/16) with a uniform instance pick
+(1/16); if all pick powers are zero it is entirely uniform. Even a dim
+instance on a CDF plateau has support. The PDF includes the uniform mass
+and the actual fraction of 32-bit draws in the selected power bin. These
+are alternative ways to select **one** light, not two light connections;
+surface light sampling and its MIS weights are unchanged.
+Before the family weight, a physical light contributes
+`T_camera * sigma_s * phase * Li * visibility / (p_position * p_pick * p_light)`,
+with unit conditional mass for delta lights. HDRI picks
+mix importance-sampled and uniform texels to cover filtered radiance even in
+texels with zero pick mass. As with surface lighting, scaled analytic area
+lights inherit the approximation described in `gpu/lightGeometry.h`. One logical
+connection checks surface visibility and medium transmittance separately;
+shadow paths evaluate extinction only. There is no albedo glow without light.
+Progressive accumulation reduces sampling noise, not finite march-step or
+early-termination bias. This one-sample preview is not a substitute for
+quality multiple scattering in thick media.
+
+## Directly sampled volume emission
+
+The World snapshots candidate **placements**, indexed by the volume TLAS
+instance and its local volume domain (not user IDs or Material IDs). Valid,
+visible MDL boxes are eligible even outside the camera frustum and even with
+zero extinction. Constant black and a direct color argument or scalar splat
+whose live volume argument is black can be omitted. Unknown expressions,
+including field, resource, and time-dependent sources, retain positive support.
+Neither native volume subtype nor the ambient term enters this proposal. It is separate from
+the analytic/surface Light Pick. There is no public lighting-mode switch.
+
+Pick one of the `N` placements uniformly, then a uniform point `y` in its full
+object-space box. For affine linear part `A` and object volume `B`, the density
+per unit world volume is `q = 1 / (N * |det A| * B)`. A point outside the field
+ROI contributes zero; do not redraw or renormalize. At a receiver `x`, multiply
+the source by `1 / (q * |y-x|²)` and the receiver's evaluated BSDF times cosine,
+or its phase. There is **no emitter cosine**. Bound visibility at the sample,
+including the emitting interval itself; the straight surface connection counts
+uncovered fractions, not specular transmission. Its surface self-hit offset
+does not shorten the medium integral. The interactive interval weight already
+contains the inverse location density `L`, camera transmittance and scattering
+coefficient.
+
+Quality partitions the paths instead of summing two estimates of the same
+source. At a reached, matched receiver with a nonterminal continuation depth,
+sample one volume connection independently of the continuation or roulette.
+Use incoming throughput and the receiver's opacity (surface) or scattering
+albedo (collision) once. On an actual matched continuous continuation, direct
+sampling already owns the segment source for *every* registered box whose
+closed domain excludes the previous receiver. Suppress only those deposits.
+This exclusion survives cutout pass-through, changes at a real scatter, and is
+independent of which emitter was picked or visible. A containing or unregistered box remains
+traversal-owned. Camera and mirror rays never lose their directly visible
+source. Extinction and all other light and TF terms are unchanged.
+
+Matched receivers are principled and MDL phase events, a compiled MDL surface BSDF whose
+root is exactly `df::diffuse_reflection_bsdf`, and native pure diffuse PBR (zero
+metallic, specular, transmission, clearcoat, sheen, iridescence). Native matte
+has a Lambertian evaluator but no sampled continuation. Both renderers light it
+directly from registered volumes, including containing boxes. Like other direct
+lighting, Quality evaluates this term at every reached matte surface, even at
+terminal depth, weighted by opacity. It does not replace a traversal estimate:
+a null coverage pass-through retains the incoming ray's emission ownership. Other
+MDL surface graphs and mixed/native unsupported lobes stay traversal-owned rather
+than treating an unmatched evaluator as their sampled continuation. Interactive
+uses its existing reflection-only bounce: an unmatched reflection (including
+a mirror) integrates traversed emission through cutout coverage up to an
+opaque surface, light proxy or exit.
+There is no second phase continuation. Unlike Quality's matched continuations,
+its marched receiver and matched surface sample even a containing box, because
+there is no complementary source estimator there. Uniform-in-volume sampling
+can have very high or even unbounded variance arbitrarily close to the receiver.
+There is no finite exclusion radius, and no performance guarantee for that near
+field.
+
+See the [MDL volume-light qualification](../../apps/tests/api/VolumeLightQualification.md)
+for the traversal comparison, variance and connection-budget checks.
 
 The MDL-enabled `TestPhysicalVolumeEquivalence` regression compares native
 and MDL transport on the same generated sparse density grid. Its optional

@@ -44,6 +44,7 @@
 #include "gpu/intersectRay.h"
 #include "gpu/sbt.h"
 #include "gpu/shadingState.h"
+#include "gpu/volumeLightSupport.h"
 
 // optix
 #include <optix_device.h>
@@ -238,7 +239,8 @@ struct VolumeDistanceSample
 // Samples the first accepted Woodcock event across intersected volume segments.
 template <typename RAY_TYPE>
 VISRTX_DEVICE VolumeDistanceSample sampleDistanceAllVolumes(
-    ScreenSample &ss, Ray ray, RAY_TYPE type, bool needNormal)
+    ScreenSample &ss, Ray ray, RAY_TYPE type, bool needNormal,
+    const vec3 *coveredReceiver = nullptr)
 {
   VolumeDistanceSample sample{};
   sample.depth = ray.t.upper;
@@ -252,7 +254,9 @@ VISRTX_DEVICE VolumeDistanceSample sampleDistanceAllVolumes(
     VolumeSegmentSample segment;
     const float depth = sampleDistanceVolume(
         ss, hit, segment, sample.anisotropy, needNormal ? &sample.normal : nullptr);
-    sample.emission += segment.emission;
+    if (!coveredReceiver || !registeredVolumeEmitter(ss.frameData->world, hit)
+        || !outsideVolumeEmitter(hit, *coveredReceiver))
+      sample.emission += segment.emission;
     if (segment.didScatter) {
       sample.albedo = segment.albedo;
       sample.depth = depth;

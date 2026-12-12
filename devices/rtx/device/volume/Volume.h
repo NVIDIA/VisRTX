@@ -44,6 +44,10 @@ struct Volume : public RegisteredObject<VolumeGPUData>
   void markFinalized() override;
 
   bool isVisible() const;
+  // Full object-space bounds of a valid volume.
+  box3 bounds() const;
+  // Whether this volume is a candidate for direct light sampling.
+  virtual bool isVolumeEmitter() const;
 
   OptixBuildInput buildInput() const;
 

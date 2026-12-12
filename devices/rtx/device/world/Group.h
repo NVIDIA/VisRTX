@@ -74,6 +74,8 @@ struct Group : public Object
   DeviceObjectIndex firstHDRI() const;
   const std::vector<Light *> &lights() const;
 
+  const std::vector<Volume *> &volumes() const;
+
   // Triangle surfaces, the Stage 1 candidates for Geometry Light synthesis.
   const std::vector<Surface *> &surfacesTriangle() const;
   // Custom-primitive surfaces (spheres, cylinders, cones, …); the

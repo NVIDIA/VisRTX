@@ -100,6 +100,32 @@ endfunction()
 
 project_add_library(SHARED)
 
+# Private host-snapshot inspection for the MDL volume light regression. No
+# render parameter, device ABI change, or query in a non-test library.
+if(VISRTX_BUILD_TESTS AND VISRTX_ENABLE_MDL_SUPPORT)
+  set_property(SOURCE world/World.cpp APPEND PROPERTY COMPILE_DEFINITIONS
+    VISRTX_TEST_VOLUME_EMITTER_SNAPSHOT)
+endif()
+
+# Developer-only variants of the MDL volume light qualification. Leave unset
+# for ordinary builds. Limit the published snapshot, not the traversal BVH.
+if(DEFINED VISRTX_TEST_VOLUME_LIGHT_MODE)
+  if(NOT VISRTX_BUILD_TESTS OR NOT VISRTX_ENABLE_MDL_SUPPORT)
+    message(FATAL_ERROR "Volume light qualification requires VISRTX_BUILD_TESTS and VISRTX_ENABLE_MDL_SUPPORT")
+  endif()
+  if(VISRTX_TEST_VOLUME_LIGHT_MODE STREQUAL "reference")
+    set_property(SOURCE world/World.cpp APPEND PROPERTY COMPILE_DEFINITIONS
+      VISRTX_TEST_VOLUME_EMITTER_LIMIT=0)
+  elseif(VISRTX_TEST_VOLUME_LIGHT_MODE STREQUAL "probes")
+    set_property(SOURCE world/World.cpp APPEND PROPERTY COMPILE_DEFINITIONS
+      VISRTX_TEST_VOLUME_EMITTER_LIMIT=1)
+    set_property(SOURCE renderer/Interactive_ptx.cu APPEND PROPERTY COMPILE_DEFINITIONS
+      VISRTX_TRACE_VOLUME_CONNECTIONS)
+  else()
+    message(FATAL_ERROR "VISRTX_TEST_VOLUME_LIGHT_MODE must be reference, probes or unset")
+  endif()
+endif()
+
 if(VISRTX_ENABLE_MDL_SUPPORT)
   embed_resource(
       ${CMAKE_CURRENT_BINARY_DIR}/../shaders/visrtx/default.mdl

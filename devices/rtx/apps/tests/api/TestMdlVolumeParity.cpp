@@ -69,7 +69,7 @@ void shadowCases()
   anari::setParameter(s.d, s.material, "source", R"mdl(mdl 1.10;
 export material main(uniform color absorption=color(0), uniform color scattering=color(0))
  = material(volume:material_volume(absorption_coefficient:absorption,
-    scattering_coefficient:scattering, emission_intensity:color(2,1,3)));)mdl");
+    scattering_coefficient:scattering, emission_intensity:color(0,1,3)));)mdl");
   anari::commitParameters(s.d, s.material);
   anari::setParameter(s.d, s.field, "origin", V3{1, -1, 1});
   anari::setParameter(s.d, s.field, "spacing", V3{2, 2, 2.f / 256});
@@ -106,13 +106,16 @@ export material main(uniform color absorption=color(0), uniform color scattering
     const auto clear = s.image(s.mdl);
     s.coefficients(V3{.5f, .5f, .5f}, V3{0, 0, 0});
     const auto medium = s.image(s.mdl);
+    // The emitting slab is off camera but on the direct-light shadow ray.
+    // Red has no authored source: isolate the physical light shadow from
+    // legitimate green/blue direct emitter lighting in interactive.
     const auto tf = s.image(s.tf);
     require(clear[0] > .05f, "shadow fixture must be lit");
     require(std::abs(medium[0] / clear[0] - .24311673f) < .02f,
         "analytic directional medium shadow");
     require(std::abs(medium[0] - tf[0]) < .02f, "TF1D medium shadow parity");
     for (int c = 0; c < 3; ++c)
-      require(std::abs(tf[c] / clear[c] - .24311673f) < .02f,
+      require(std::abs(tf[c] / clear[0] - .24311673f) < .02f,
           "red TF casts a neutral shadow with analytic transmittance");
     if (std::string(mode) == "interactive") {
       anari::setParameter(s.d, s.renderer, "volumeSamplingRateShadows", .0001f);

@@ -63,6 +63,16 @@ void Volume::markFinalized()
   // No BLAS bump — most volume finalizations are TF tweaks; AABB stays put.
 }
 
+box3 Volume::bounds() const
+{
+  return gpuData().bounds;
+}
+
+bool Volume::isVolumeEmitter() const
+{
+  return false;
+}
+
 bool Volume::isVisible() const
 {
   return m_visible;
@@ -72,8 +82,8 @@ OptixBuildInput Volume::buildInput() const
 {
   OptixBuildInput buildInput{};
 
-  auto gd = gpuData();
-  m_aabbsBuffer.upload(&gd.bounds);
+  const auto box = bounds();
+  m_aabbsBuffer.upload(&box);
   m_aabbsBufferPtr = (CUdeviceptr)m_aabbsBuffer.ptr();
 
   buildInput.type = OPTIX_BUILD_INPUT_TYPE_CUSTOM_PRIMITIVES;

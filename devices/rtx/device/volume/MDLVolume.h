@@ -15,6 +15,7 @@ struct MDLVolume : Volume
   void commitParameters() override;
   void finalize() override;
   bool isValid() const override;
+  bool isVolumeEmitter() const override;
 
  private:
   VolumeGPUData gpuData() const override;
@@ -38,6 +39,7 @@ struct MDLVolume : Volume
   box3 m_extent{};
   box3 m_publishedBounds{};
   bool m_publishedValid{false};
+  bool m_publishedEmitter{false};
   float m_stepSize{};
   float m_majorant{0.f};
   std::string m_error;
