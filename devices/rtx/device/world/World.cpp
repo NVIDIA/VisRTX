@@ -49,7 +49,6 @@
 #include <set>
 
 #ifdef USE_MDL
-#include "geometry/ComputeTangent.h"
 #include "material/MDL.h"
 #endif // defined(USE_MDL)
 

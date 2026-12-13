@@ -33,6 +33,7 @@
 #include "gpu/gpu_decl.h"
 #include "gpu/gpu_math.h"
 #include "gpu/gpu_objects.h"
+#include "gpu/normalMapFrame.h"
 #include "gpu/sampleLight.h"
 #include "gpu/shadingState.h"
 #include "gpu/shading_api.h"
@@ -47,15 +48,11 @@ using namespace visrtx::detail;
 //-----------------------------------------------------------------------------
 
 VISRTX_DEVICE vec3 applyNormalMap(
-    const vec3 &tangentSpaceNormal, const SurfaceHit &hit, const vec3 &N)
+    const vec3 &tangentSpaceNormal, const TangentFrame &frame, const vec3 &N)
 {
-  vec3 T = normalize(hit.tU);
-  vec3 B = normalize(hit.tV);
-  // Gram-Schmidt to build an orthonormal frame tied to N.
-  T = normalize(T - dot(T, N) * N);
-  B = normalize(B - dot(B, N) * N - dot(B, T) * T);
-  return normalize(T * tangentSpaceNormal.x + B * tangentSpaceNormal.y
-      + N * tangentSpaceNormal.z);
+  const auto basis = orthonormalNormalMapFrame(frame, N);
+  return normalize(basis.t * tangentSpaceNormal.x
+      + basis.b * tangentSpaceNormal.y + N * tangentSpaceNormal.z);
 }
 
 VISRTX_DEVICE vec3 sampleNormalMap(const FrameGPUData &fd,
@@ -68,8 +65,13 @@ VISRTX_DEVICE vec3 sampleNormalMap(const FrameGPUData &fd,
   // Per the ANARI spec the sampler already returns the tangent-space normal;
   // decoding texels (2 * texel - 1) is the app's job, via outTransform and
   // outOffset.
-  const vec3 ts = normalize(vec3(evaluateSampler(fd, samplerIdx, hit)));
-  const vec3 N = applyNormalMap(ts, hit, hit.Ns);
+  const auto &sampler = getSamplerData(fd, samplerIdx);
+  const auto input = resolveNormalMapInput(hit, sampler);
+  const vec4 sample = input.sampleResolvedAttribute
+      ? evaluateImageTextureSampler(
+            sampler, readAttributeValue(input.attribute, hit))
+      : evaluateSampler(fd, samplerIdx, hit);
+  const vec3 N = applyNormalMap(normalize(vec3(sample)), input.frame, hit.Ns);
   // Negated comparison catches NaN (zero-valued samples, zero-summed tangents)
   // as well as zero-length results — fall back to the geometric normal so the
   // shading frame is always usable.

@@ -247,7 +247,8 @@ VISRTX_DEVICE void computeTangentSpace(
 
     const bool hasTangentsFV = ggd.tri.vertexTangentsFV != nullptr;
     const bool hasTangentsV = ggd.tri.vertexTangents != nullptr;
-    if (hasTangentsFV || hasTangentsV) {
+    hit.deriveTangentFrame = !hasTangentsFV && !hasTangentsV;
+    if (!hit.deriveTangentFrame) {
       const uvec3 tIdx =
           hasTangentsFV ? uvec3(0, 1, 2) + (hit.primID * 3) : idx;
       const vec4 *tArr =
@@ -298,7 +299,8 @@ VISRTX_DEVICE void computeTangentSpace(
       hit.Ng = -hit.Ng;
     hit.Ns = hit.Ng;
 
-    if (ggd.quad.vertexTangents != nullptr) {
+    hit.deriveTangentFrame = ggd.quad.vertexTangents == nullptr;
+    if (!hit.deriveTangentFrame) {
       // Interpolate bilinearly over the quad, like its attributes (see
       // readAttributeValue), building each corner's bitangent from its own
       // sign and normal as the triangle path does.
@@ -324,7 +326,7 @@ VISRTX_DEVICE void computeTangentSpace(
       hit.tU = normalize(bilerp(T));
       hit.tV = normalize(bilerp(B));
     } else {
-      auto tangentSpace = computeOrthonormalBasis(hit.Ng);
+      auto tangentSpace = computeOrthonormalBasis(normalize(hit.Ng));
       hit.tU = tangentSpace[0];
       hit.tV = tangentSpace[1];
     }

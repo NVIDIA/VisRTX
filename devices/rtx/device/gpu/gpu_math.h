@@ -139,6 +139,8 @@ struct SurfaceHit
   vec3 tV;
   bool isFrontFace : 1;
   bool foundHit : 1;
+  // Set only on real mesh hits without authored tangents.
+  bool deriveTangentFrame : 1;
   // Unit direction from the hitpoint back toward the ray origin, so materials
   // can keep their shading normal valid for the viewer (adjustNormalForView.h).
   vec3 V;
@@ -159,7 +161,9 @@ struct SurfaceHit
 
   VISRTX_DEVICE bool isLightProxy() const;
 
-  VISRTX_DEVICE SurfaceHit() : isFrontFace(false), foundHit(false) {}
+  VISRTX_DEVICE SurfaceHit()
+      : isFrontFace(false), foundHit(false), deriveTangentFrame(false)
+  {}
 };
 
 // Inlined definitions ////////////////////////////////////////////////////////

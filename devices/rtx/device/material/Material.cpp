@@ -75,8 +75,8 @@ void Material::warnIfNormalMapNotOnAttribute0(
 {
   if (sampler && sampler->inAttribute() != "attribute0") {
     reportMessage(ANARI_SEVERITY_WARNING,
-        "'%s' sampler reads '%s', but normal maps are applied in a tangent "
-        "frame that follows 'attribute0'",
+        "'%s' sampler reads '%s', but the MDL PBR wrapper uses "
+        "texture space 0 for this binding by default",
         paramName,
         sampler->inAttribute().c_str());
   }

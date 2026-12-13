@@ -31,6 +31,7 @@
 
 #include "gpu/adjustNormalForView.h"
 #include "gpu/evalMaterialParameters.h"
+#include "gpu/normalMapFrame.h"
 #include "gpu/gpu_decl.h"
 #include "gpu/gpu_objects.h"
 #include "gpu/shadingState.h"
@@ -99,12 +100,10 @@ VISRTX_CALLABLE void __direct_callable__init(MDLShadingState *shadingState,
   auto position = hit->hitpoint;
   auto Ns = hit->Ns;
   auto Ng = hit->Ng;
-  auto tU = hit->tU;
-  auto tV = hit->tV;
 
   // One texture space per ANARI attribute0..3; matches kNumTextureSpaces in
-  // libmdl/MDLBackendConfig.h. Tangent frame is the geometry's; multi-UV
-  // materials reuse it for every slot (no per-attribute tangent track yet).
+  // libmdl/MDLBackendConfig.h. Without authored tangents, each slot follows
+  // its own chart. Arbitrary coordinate remapping in MDL is not tracked.
   static_assert(libmdl::kNumTextureSpaces == 4);
   auto &attributes = shadingState->textureHandler;
   attributes.attributePresentMask = 0;
@@ -121,19 +120,12 @@ VISRTX_CALLABLE void __direct_callable__init(MDLShadingState *shadingState,
     if (i < 4) {
       shadingState->textureCoords[i] = vec3(value);
       attributes.attributeW[i] = value.w;
+      const auto frame = resolveTangentFrame(*hit, source, mat4(1.f));
+      shadingState->textureTangentsU[i] = frame.t;
+      shadingState->textureTangentsV[i] = frame.b;
     } else
       attributes.attributeColor = value;
   }
-
-  shadingState->textureTangentsU[0] = tU;
-  shadingState->textureTangentsU[1] = tU;
-  shadingState->textureTangentsU[2] = tU;
-  shadingState->textureTangentsU[3] = tU;
-
-  shadingState->textureTangentsV[0] = tV;
-  shadingState->textureTangentsV[1] = tV;
-  shadingState->textureTangentsV[2] = tV;
-  shadingState->textureTangentsV[3] = tV;
 
   shadingState->state.animation_time = fd->mdlAnimationTime;
   shadingState->state.geom_normal = bit_cast<float3>(Ng);

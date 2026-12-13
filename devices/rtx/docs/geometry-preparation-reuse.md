@@ -16,8 +16,9 @@ preparation. A scalar parameter such as `radius` is still a preparation input.
 
 Triangle, quad, sphere, curve, cone, cylinder, and SDF geometries opt into a
 preparation-preserving finalization path. Changing only geometry-wide attributes
-republishes the geometry registry slot without regenerating tangents, indices,
-radii, bounds, or area CDFs, and without invalidating the surface BLAS timestamp.
+republishes the geometry registry slot without restaging authored tangents or
+regenerating indices, radii, bounds, or area CDFs, and without invalidating the
+surface BLAS timestamp.
 Normal object-finalization timestamps still advance, so automatic accumulation
 reset remains intact. Before replacing parameter references, the input-retirement
 check compares the declared committed preparation inputs and referenced-object
@@ -41,7 +42,7 @@ existing full-preparation behavior; they do not opt in.
 `Geometry::declarePreparationParameters(parameters)` is the opt-in seam, called
 once in the subtype constructor before its first commit. A subtype must list
 **every consumed parameter except geometry-wide attributes**, including inputs
-read lazily by tangent generation or `gpuData()`. These are the subtype's
+read lazily by `gpuData()`. These are the subtype's
 preparation inputs. The base adds primitive and vertex
 attribute arrays and primitive IDs. When adding a subtype parameter, update its
 list or keep that subtype on the default conservative path. The declaration is
@@ -184,9 +185,9 @@ The existing shared-array, privatization, frame, denoiser and isosurface tests
 exercise the producer paths.
 
 This is not concurrent in-place scene replacement. Legacy default-stream events
-can include preceding work on blocking streams; tangent generation and field-grid
-preparation retain their legacy synchronization, and `cudaMalloc`/`cudaFree` can
-still serialize work. Frame/renderer payloads and group index tables still use
+can include preceding work on blocking streams; authored float3 tangent staging
+and field-grid preparation retain their legacy synchronization, and
+`cudaMalloc`/`cudaFree` can still serialize work. Frame/renderer payloads and group index tables still use
 legacy uploads. Removing those dependencies requires further producer migration
 and allocation ownership changes. Overlapping replacement with active rendering also
 requires separate storage generations and last-use tracking for all consumers,
@@ -343,8 +344,8 @@ run. Observer-only input updates take the same path one geometry at a time.
 Last-public-release of
 shared host arrays during an active upload joins the preparation stream before
 the application may free its source memory. Quad/curve generated-data completion,
-tangent generation, and field/isosurface
-preparation retain their current synchronous paths. This does not introduce
+authored float3 tangent staging, and field/isosurface preparation retain their
+current synchronous paths. This does not introduce
 independent scene generations or concurrent in-place replacement during tracing.
 
 `TestDeferredGeometryPreparation` covers recommitting a queued geometry, retained
