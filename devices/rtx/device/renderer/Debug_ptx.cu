@@ -32,6 +32,7 @@
 #include "DebugMethod.h"
 #include "gpu/evalShading.h"
 #include "gpu/intersectRay.h"
+#include "gpu/normalMapFrame.h"
 #include "gpu/renderer/common.h"
 #include "gpu/renderer/raygen_helpers.h"
 #include "gpu/shadingState.h"
@@ -137,16 +138,33 @@ VISRTX_DEVICE void handleSurfaceHit()
     rd.outColor = abs(readAttributeValue(MaterialAttribute::WORLD_NORMAL, rd));
     break;
   case DebugMethod::TANGENT_U:
-    rd.outColor = rd.tU * 0.5f + 0.5f;
-    break;
-  case DebugMethod::TANGENT_HANDEDNESS: {
-    float handedness = copysignf(1.0f, dot(cross(rd.Ns, rd.tU), rd.tV));
-    rd.outColor = vec3(handedness, -handedness, 0.f);
-    break;
-  }
   case DebugMethod::TANGENT_V:
-    rd.outColor = rd.tV * 0.5f + 0.5f;
-    break;
+  case DebugMethod::TANGENT_HANDEDNESS: {
+    rd.outColor = vec3(0.f);
+    if (!rd.material
+        || rd.material->callableBaseIndex
+            != static_cast<uint32_t>(SbtCallableEntryPoints::PBR))
+      return;
+    const auto samplerIdx =
+        rd.material->materialData.physicallyBased.normalSampler;
+    if (samplerIdx == ~DeviceObjectIndex{0})
+      return;
+    const auto &sampler = getSamplerData(frameData, samplerIdx);
+    const auto input = resolveNormalMapInput(rd, sampler);
+    const auto frame = orthonormalNormalMapFrame(input.frame, rd.Ns);
+    const float t2 = dot(frame.t, frame.t);
+    const float b2 = dot(frame.b, frame.b);
+    if (!isfinite(t2) || !isfinite(b2) || t2 <= 0.f || b2 <= 0.f)
+      return;
+    if (method == DebugMethod::TANGENT_HANDEDNESS) {
+      const float sign = copysignf(1.f, dot(cross(rd.Ns, frame.t), frame.b));
+      rd.outColor = vec3(sign, -sign, 0.f);
+    } else {
+      const vec3 axis = method == DebugMethod::TANGENT_U ? frame.t : frame.b;
+      rd.outColor = axis * 0.5f + 0.5f;
+    }
+    return; // encode the resolved frame without view-angle modulation
+  }
   case DebugMethod::HAS_MATERIAL:
     rd.outColor = boolColor(rd.material);
     break;
@@ -207,6 +225,11 @@ VISRTX_DEVICE void handleVolumeHit()
     break;
   case DebugMethod::BACKFACE:
     rd.outColor = boolColor(optixIsFrontFaceHit());
+    break;
+  case DebugMethod::TANGENT_U:
+  case DebugMethod::TANGENT_V:
+  case DebugMethod::TANGENT_HANDEDNESS:
+    rd.outColor = vec3(0.f); // volumes have no base normal-map binding
     break;
   default:
     rd.outColor = vec3(1.f);

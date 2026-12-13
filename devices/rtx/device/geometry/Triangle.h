@@ -59,10 +59,6 @@ struct Triangle : public Geometry
   std::optional<PrimitiveInput> areaInput() const override;
   size_t primitiveCount() const;
 
-  // Generate tangents that follow attribute0 when none were authored, into
-  // the per-vertex or per-corner finalized buffer (see ComputeTangent.h).
-  void generateTangents();
-
   helium::ChangeObserverPtr<Array1D> m_index;
   helium::ChangeObserverPtr<Array1D> m_vertex;
   helium::IntrusivePtr<Array1D> m_vertexNormal;
@@ -72,14 +68,8 @@ struct Triangle : public Geometry
   helium::IntrusivePtr<Array1D> m_vertexTangent;
   helium::IntrusivePtr<Array1D> m_vertexTangentFV;
 
-  // Finalized per-vertex tangents (vec4). Empty when vertex.tangent is VEC4
-  // (read zero-copy), or when it is absent/unusable and a usable
-  // faceVarying.tangent took priority, or when generation was attempted but
-  // failed or produced per-corner tangents. Non-empty when holding VEC3->vec4
-  // padded tangents, or per-vertex generated tangents.
+  // Staging for authored float3 tangents; float4 arrays are read directly.
   DeviceBuffer m_vertexTangentFinalized;
-  // Finalized faceVarying tangents: VEC3->vec4 padded authored tangents, or
-  // per-corner generated tangents. Empty if the input is already VEC4.
   DeviceBuffer m_vertexTangentFVFinalized;
 
   CUdeviceptr m_vertexBufferPtr{};

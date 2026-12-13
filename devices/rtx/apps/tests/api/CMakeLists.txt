@@ -225,9 +225,13 @@ if (NOT VISRTX_USE_MDL_FOR_PHYSICALLY_BASED)
 endif()
 make_test(TestPbrSpecularDefault)
 make_test(TestNormalMapDecode)
-make_test(TestGeneratedTangents)
-target_link_libraries(TestGeneratedTangents PRIVATE CUDA::cudart)
-add_test(NAME TestDeviceGeneratedTangents COMMAND TestGeneratedTangents --device)
+make_test(TestTangentFallback)
+target_link_libraries(TestTangentFallback PRIVATE CUDA::cudart)
+add_test(NAME TestDeviceTangentFallback COMMAND TestTangentFallback --device)
+if (VISRTX_USE_MDL_FOR_PHYSICALLY_BASED)
+  target_compile_definitions(
+    TestTangentFallback PRIVATE VISRTX_TEST_PHYSICALLY_BASED_IS_MDL)
+endif()
 make_test(TestShadingNormalGrazing)
 if (VISRTX_USE_MDL_FOR_PHYSICALLY_BASED)
   # Its closed-form reference models the backend's diffuse lobe.
@@ -261,7 +265,7 @@ if (VISRTX_ENABLE_MDL_SUPPORT)
   target_compile_definitions(
     TestNormalMapDecode PRIVATE VISRTX_TEST_MDL_WRAPPER)
   target_compile_definitions(
-    TestGeneratedTangents PRIVATE VISRTX_TEST_MDL_WRAPPER)
+    TestTangentFallback PRIVATE VISRTX_TEST_MDL_TANGENT_SPACES)
   target_compile_definitions(
     TestShadingNormalGrazing PRIVATE VISRTX_TEST_MDL_WRAPPER)
   make_test(TestEmissiveMdlLight)

@@ -31,7 +31,7 @@
 
 #include "Triangle.h"
 
-#include "geometry/ComputeTangent.h"
+#include "geometry/AuthoredTangent.h"
 
 namespace visrtx {
 
@@ -53,25 +53,6 @@ Triangle::Triangle(DeviceGlobalState *d)
 }
 
 Triangle::~Triangle() = default;
-
-void Triangle::generateTangents()
-{
-  auto uvs = getParamObject<Array1D>("vertex.attribute0");
-  auto uvsFV = getParamObject<Array1D>("faceVarying.attribute0");
-
-  TangentGenerationInput input;
-  input.positions = m_vertex.get();
-  input.indices =
-      m_index ? m_index->beginAs<uvec3>(AddressSpace::GPU) : nullptr;
-  input.numTriangles = primitiveCount();
-  input.normals = m_vertexNormal.ptr;
-  input.normalsFV = m_vertexNormalFV.ptr;
-  input.uvs = uvs;
-  input.uvsFV = uvsFV;
-
-  visrtx::generateTangents(
-      this, input, m_vertexTangentFinalized, m_vertexTangentFVFinalized);
-}
 
 void Triangle::commitParameters()
 {
@@ -136,14 +117,12 @@ bool Triangle::prepare()
         numTriangles);
   }
 
-  bool hasTangent = prepareTangentArray(
+  prepareTangentArray(
       this, m_vertexTangent, m_vertexTangentFinalized, "vertex.tangent");
-  hasTangent |= prepareTangentArray(this,
+  prepareTangentArray(this,
       m_vertexTangentFV,
       m_vertexTangentFVFinalized,
       "faceVarying.tangent");
-  if (!hasTangent)
-    generateTangents();
 
   reportMessage(ANARI_SEVERITY_DEBUG,
       "finalizing %s triangle geometry",

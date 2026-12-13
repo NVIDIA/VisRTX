@@ -30,7 +30,7 @@
  */
 
 #include "Quad.h"
-#include "geometry/ComputeTangent.h"
+#include "geometry/AuthoredTangent.h"
 
 namespace visrtx {
 
@@ -85,9 +85,8 @@ bool Quad::prepare()
         m_vertexTangent->size(),
         m_vertex->size());
   }
-  if (!prepareTangentArray(
-          this, m_vertexTangent, m_vertexTangentFinalized, "vertex.tangent"))
-    generateTangents();
+  prepareTangentArray(
+      this, m_vertexTangent, m_vertexTangentFinalized, "vertex.tangent");
 
   m_vertexBufferPtr = (CUdeviceptr)m_vertex->beginAs<vec3>(AddressSpace::GPU);
 
@@ -151,25 +150,6 @@ bool Quad::generateIndices()
       m_index ? m_index->beginAs<uvec4>(AddressSpace::GPU) : nullptr,
       n,
       m_indices);
-}
-
-void Quad::generateTangents()
-{
-  auto uvs = getParamObject<Array1D>("vertex.attribute0");
-
-  // Quads are intersected and interpolated as their two-triangle split, so
-  // generate over that split. Quads have no face-varying data, so the result
-  // is always per vertex.
-  TangentGenerationInput input;
-  input.positions = m_vertex.get();
-  input.indices = m_indices.ptrAs<uvec3>();
-  input.numTriangles = m_numTriangles;
-  input.normals = m_vertexNormal.ptr;
-  input.uvs = uvs;
-
-  DeviceBuffer unusedPerCorner;
-  visrtx::generateTangents(
-      this, input, m_vertexTangentFinalized, unusedPerCorner);
 }
 
 } // namespace visrtx

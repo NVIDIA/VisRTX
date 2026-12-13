@@ -53,7 +53,6 @@ struct Quad : public Geometry
   bool prepare() override;
   GeometryGPUData gpuData() const override;
   bool generateIndices();
-  void generateTangents();
 
   DeviceBuffer m_indices;
   size_t m_numTriangles{0};
@@ -64,9 +63,7 @@ struct Quad : public Geometry
   helium::IntrusivePtr<Array1D> m_vertexTangent;
   GeometryAttributes m_vertexAttributes;
 
-  // Finalized per-vertex tangents (vec4): VEC3->vec4 padded authored tangents,
-  // or tangents generated over the two-triangle split. Empty when
-  // vertex.tangent is VEC4 (read zero-copy) or none could be made.
+  // Staging for authored float3 tangents; float4 arrays are read directly.
   DeviceBuffer m_vertexTangentFinalized;
 
   CUdeviceptr m_vertexBufferPtr{};

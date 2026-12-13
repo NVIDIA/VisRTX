@@ -136,7 +136,7 @@ set(SOURCES
   frame/Denoiser.cu
   frame/Frame.cu
 
-  geometry/ComputeTangent.cu
+  geometry/AuthoredTangent.cu
   geometry/GeometryPreparation.cpp
   geometry/PreparationResults.cpp
   geometry/Preprocessing.cu
