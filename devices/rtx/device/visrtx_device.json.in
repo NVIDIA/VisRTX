@@ -52,6 +52,7 @@
       "khr_sampler_imagexd_clamp_to_border",
       "khr_sampler_primitive",
       "khr_sampler_transform",
+      "visrtx_sampler_spatial_field",
       "khr_spatial_field_nanovdb",
       "khr_spatial_field_structured_regular",
       "khr_spatial_field_structured_regular_cell_centered",

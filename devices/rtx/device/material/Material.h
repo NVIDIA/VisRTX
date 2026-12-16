@@ -88,7 +88,7 @@ template <typename T>
 inline void populateMaterialParameter(
     MaterialParameter &mp, T value, Sampler *sampler, const std::string &attrib)
 {
-  if (sampler && sampler->isValid()) {
+  if (sampler && sampler->canBind()) {
     mp.type = MaterialParameterType::SAMPLER;
     mp.sampler = sampler->index();
   } else if (!attrib.empty()) {

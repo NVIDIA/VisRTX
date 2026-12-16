@@ -46,6 +46,12 @@ struct Sampler : public RegisteredObject<SamplerGPUData>
 
   virtual int numChannels() const = 0;
 
+  // Whether a material parameter may use this sampler rather than fall back
+  // to an attribute or a constant. Defaults to isValid(), which checks whether
+  // the sampler currently has a usable resource. A sampler with a defined
+  // result when its resource is missing can stay bound across resource edits.
+  virtual bool canBind() const;
+
   // Average sampled value, used only to size a textured emitter's Pick Power
   // (variance, never bias). The default assumes a fully-lit unit value so an
   // un-averaged sampler is still picked; Image2D overrides with the mean texel.

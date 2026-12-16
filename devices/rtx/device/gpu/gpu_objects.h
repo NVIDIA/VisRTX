@@ -354,6 +354,7 @@ enum class SamplerType
   TEXTURE3D,
   PRIMITIVE,
   TRANSFORM,
+  SPATIAL_FIELD,
   UNKNOWN
 };
 
@@ -387,6 +388,13 @@ struct PrimIDSamplerData
   uint32_t offset;
 };
 
+struct SpatialFieldSamplerData
+{
+  DeviceObjectIndex index;
+  float lower[3];
+  float upper[3];
+};
+
 struct SamplerGPUData
 {
   SamplerType type{SamplerType::UNKNOWN};
@@ -404,6 +412,7 @@ struct SamplerGPUData
     Image2DData image2D;
     Image3DData image3D;
     PrimIDSamplerData primitive;
+    SpatialFieldSamplerData spatialField;
   };
 };
 

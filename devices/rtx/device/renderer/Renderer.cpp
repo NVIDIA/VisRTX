@@ -1065,6 +1065,10 @@ void Renderer::initOptixPipeline()
         "__direct_callable__rayMarchVolumeCustom";
     callableDescs[SBT_CALLABLE_CUSTOM_OFFSET
         + int(SpatialFieldSamplerEntryPoints::RayMarchVolume)] = samplerDesc;
+    samplerDesc.callables.entryFunctionNameDC =
+        "__direct_callable__sampleSpatialFieldPoint";
+    callableDescs[int(SbtCallableEntryPoints::SpatialFieldSamplePoint)] =
+        samplerDesc;
 
 #ifdef USE_MDL
     if (state.mdl) {
