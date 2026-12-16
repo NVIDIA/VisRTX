@@ -186,6 +186,7 @@ set(SOURCES
   sampler/ImageSampler.cpp
   sampler/PrimitiveSampler.cpp
   sampler/Sampler.cpp
+  sampler/SpatialFieldSampler.cpp
   sampler/TextureStats.cu
   sampler/TransformSampler.cpp
   sampler/UnknownSampler.cpp

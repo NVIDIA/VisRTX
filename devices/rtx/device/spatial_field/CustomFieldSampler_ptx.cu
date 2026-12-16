@@ -28,6 +28,8 @@
 #include VISRTX_CUSTOM_FIELD_DATA_HEADER
 #endif
 
+#include "spatial_field/FieldSamplerDispatch.h"
+
 // Include per-field sampler implementations
 #ifdef VISRTX_CUSTOM_SAMPLERS_HEADER
 #include VISRTX_CUSTOM_SAMPLERS_HEADER
@@ -70,6 +72,21 @@ VISRTX_CALLABLE float __direct_callable__sampleValueCustom(
     const vec3 *location)
 {
   return sampleCustomImpl(samplerState->custom, *location);
+}
+
+// One shared SBT entry serves sparse material field lookups without
+// duplicating the built-in sampling code in each material module.
+VISRTX_CALLABLE float __direct_callable__sampleSpatialFieldPoint(
+    const SpatialFieldGPUData *field, const vec3 *location)
+{
+  if (field->samplerCallableIndex == SbtCallableEntryPoints::SpatialFieldSamplerCustom)
+    return sampleCustomImpl(field->data.custom, *location);
+
+  float value = std::numeric_limits<float>::quiet_NaN();
+  dispatchBuiltinFieldSampler(*field, [&](auto &state, const auto &data) {
+    value = sampleValue(state, data, *location);
+  });
+  return value;
 }
 
 // Central-difference gradient of the user value sampler. Returns the

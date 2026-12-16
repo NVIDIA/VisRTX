@@ -34,6 +34,7 @@
 #include "gpu_objects.h"
 #include "gpu_util.h"
 #include "sampleLight.h"
+#include "sampleSpatialFieldPoint.h"
 
 #include "utility/AnariTypeHelpers.h"
 
@@ -451,6 +452,10 @@ VISRTX_DEVICE vec4 evaluateSampler(
   case SamplerType::PRIMITIVE: {
     retval = getAttributeValue(
         sampler.primitive.attr, hit.primID + sampler.primitive.offset, retval);
+    break;
+  }
+  case SamplerType::SPATIAL_FIELD: {
+    retval = evaluateSpatialFieldSampler(fd, sampler, vec3(tc));
     break;
   }
   case SamplerType::TRANSFORM: {

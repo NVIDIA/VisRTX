@@ -1,0 +1,127 @@
+{
+  "info": {
+    "name": "VISRTX_SAMPLER_SPATIAL_FIELD",
+    "type": "extension",
+    "dependencies": [
+      "anari_core_1_0"
+    ]
+  },
+  "objects": [
+    {
+      "type": "ANARI_SAMPLER",
+      "name": "spatialField",
+      "description": "Filtered lookup of an existing Spatial Field in object units",
+      "parameters": [
+        {
+          "name": "name",
+          "types": [
+            "ANARI_STRING"
+          ],
+          "tags": [],
+          "description": "Optional object name"
+        },
+        {
+          "name": "field",
+          "types": [
+            "ANARI_SPATIAL_FIELD"
+          ],
+          "tags": [
+            "required"
+          ],
+          "description": "Spatial Field that supplies the values, filtering, and region of interest"
+        },
+        {
+          "name": "inAttribute",
+          "types": [
+            "ANARI_STRING"
+          ],
+          "tags": [
+            "attribute"
+          ],
+          "default": "attribute0",
+          "description": "Input coordinate attribute for native material sampling"
+        },
+        {
+          "name": "inTransform",
+          "types": [
+            "ANARI_FLOAT32_MAT4"
+          ],
+          "tags": [],
+          "default": [
+            1,
+            0,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            0,
+            0,
+            1
+          ],
+          "description": "Transform applied before probing the field"
+        },
+        {
+          "name": "inOffset",
+          "types": [
+            "ANARI_FLOAT32_VEC4"
+          ],
+          "tags": [],
+          "default": [
+            0,
+            0,
+            0,
+            0
+          ],
+          "description": "Offset added to the transformed input coordinate"
+        },
+        {
+          "name": "outTransform",
+          "types": [
+            "ANARI_FLOAT32_MAT4"
+          ],
+          "tags": [],
+          "default": [
+            1,
+            0,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            0,
+            0,
+            1
+          ],
+          "description": "Transform applied to the packed scalar result"
+        },
+        {
+          "name": "outOffset",
+          "types": [
+            "ANARI_FLOAT32_VEC4"
+          ],
+          "tags": [],
+          "default": [
+            0,
+            0,
+            0,
+            0
+          ],
+          "description": "Offset added to the transformed output"
+        }
+      ]
+    }
+  ]
+}

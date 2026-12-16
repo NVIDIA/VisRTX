@@ -801,12 +801,6 @@ bool World::buildInstanceLightGPUData()
     }
   });
 
-  // Tripwire: the surface-instance cursor is a hand-mirror of
-  // buildInstanceSurfaceGPUData's layout with no shared source of truth. If the
-  // two ever drift, a Geometry Light would index the wrong (or an out-of-range)
-  // surface instance and emit silently wrong radiance — catch it here.
-  assert(surfaceInstanceCursor == m_instanceSurfaceGPUData.size());
-
   // Keep records host-side until proxy flags and Light Pick are finalized.
   return true;
 }

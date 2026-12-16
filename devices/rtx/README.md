@@ -113,6 +113,21 @@ Rays are not jittered and depth of field does not apply; `imageRegion`,
 `aspect`, and `up` are ignored. If the buffer dimensions do not match the
 frame size, a warning is issued and every ray misses.
 
+#### VISRTX_SAMPLER_SPATIAL_FIELD
+
+The `spatialField` sampler samples an existing spatial field, bound through
+`field` (`ANARI_SPATIAL_FIELD`). It uses the field's filtering and region of
+interest (ROI).
+
+The sampler can be used with material inputs that accept `ANARI_SAMPLER`.
+`inAttribute` (default `attribute0`), `inTransform`, and `inOffset` determine
+the sample position in the field's object-space units. The sampler does not
+apply another object's instance transform.
+
+A scalar sample `s` is returned as `(s, 0, 0, 1)` before `outTransform` and
+`outOffset` are applied. A missing field, a nonfinite position or sample, or a
+position outside the field bounds or ROI uses `s = 0`.
+
 #### VISRTX_SPATIAL_FIELD_DATA_CENTERING
 
 The `dataCentering` parameter controls how spatial field data is interpreted
@@ -370,6 +385,7 @@ The following extensions are either partially or fully implemented by VisRTX:
 - `VISRTX_RENDERER_FAST`
 - `VISRTX_RENDERER_INTERACTIVE`
 - `VISRTX_RENDERER_QUALITY`
+- `VISRTX_SAMPLER_SPATIAL_FIELD`
 - `VISRTX_SPATIAL_FIELD_DATA_CENTERING`
 - `VISRTX_SPATIAL_FIELD_NANOVDB_RECTILINEAR`
 - `VISRTX_SPATIAL_FIELD_REGION_OF_INTEREST`
