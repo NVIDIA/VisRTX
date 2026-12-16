@@ -138,6 +138,17 @@ VISRTX_DEVICE void storeResult(T (&res)[SIZE], Vs &&...vs)
       res, std::make_integer_sequence<Size, SIZE>{}, std::forward<Vs>(vs)...);
 }
 
+// MDL texture indices address the live argument/resource table, not the
+// global sampler registry. Index zero and empty slots are invalid resources.
+VISRTX_DEVICE const SamplerGPUData *textureSampler(
+    const TextureHandler &handler, mi::Uint32 index)
+{
+  if (!index || index > handler.numSamplers)
+    return nullptr;
+  const auto slot = handler.samplers[index - 1];
+  return slot < 0 ? nullptr : &getSamplerData(*handler.fd, slot);
+}
+
 // Sampler invSize helpers — the MDL texture dimensionality may not match the
 // actual ANARI sampler type (e.g. image1D bound to a texture_2d parameter).
 // Reading the wrong union member would hit uninitialized memory.
@@ -183,9 +194,9 @@ VISRTX_CALLABLE void tex_lookup_float4_2d(float (&result)[4],
     float frame)
 {
   vec4 sample(0.0f);
-  if (tex_texture_isvalid(textureHandler, textureIdx)) {
-    auto samplerData = getSamplerData(
-        *textureHandler->fd, textureHandler->samplers[textureIdx - 1]);
+  const auto *sampler = textureSampler(*textureHandler, textureIdx);
+  if (sampler && sampler->type != SamplerType::SPATIAL_FIELD) {
+    const auto &samplerData = *sampler;
     auto invSize = getInvSize2D(samplerData);
     ::float2 coords = {coord[0], coord[1]};
 
@@ -208,9 +219,9 @@ VISRTX_CALLABLE void tex_lookup_float3_2d(float (&result)[3],
     float frame)
 {
   vec3 sample(0.0f);
-  if (tex_texture_isvalid(textureHandler, textureIdx)) {
-    auto samplerData = getSamplerData(
-        *textureHandler->fd, textureHandler->samplers[textureIdx - 1]);
+  const auto *sampler = textureSampler(*textureHandler, textureIdx);
+  if (sampler && sampler->type != SamplerType::SPATIAL_FIELD) {
+    const auto &samplerData = *sampler;
     auto invSize = getInvSize2D(samplerData);
     ::float2 coords = {coord[0], coord[1]};
 
@@ -231,9 +242,9 @@ VISRTX_CALLABLE void tex_texel_float4_2d(float (&result)[4],
     float frame)
 {
   vec4 sample(0.0f);
-  if (tex_texture_isvalid(textureHandler, textureIdx)) {
-    auto samplerData = getSamplerData(
-        *textureHandler->fd, textureHandler->samplers[textureIdx - 1]);
+  const auto *sampler = textureSampler(*textureHandler, textureIdx);
+  if (sampler && sampler->type != SamplerType::SPATIAL_FIELD) {
+    const auto &samplerData = *sampler;
     sample = evaluateImageTexelSampler(
         samplerData, vec4(coord[0], coord[1], 0.0f, 0.0f));
   }
@@ -242,6 +253,39 @@ VISRTX_CALLABLE void tex_texel_float4_2d(float (&result)[4],
 }
 
 // 3D lookup
+
+VISRTX_DEVICE vec4 lookupTexture3D(
+    const TextureHandler &handler,
+    mi::Uint32 textureIdx,
+    float const coord[3],
+    mi::neuraylib::Tex_wrap_mode wrapU,
+    mi::neuraylib::Tex_wrap_mode wrapV,
+    mi::neuraylib::Tex_wrap_mode wrapW,
+    const float cropU[2],
+    const float cropV[2],
+    const float cropW[2])
+{
+  const auto *sampler = textureSampler(handler, textureIdx);
+  if (!sampler)
+    return vec4(0.f);
+  if (sampler->type == SamplerType::SPATIAL_FIELD) {
+    // Field resources take physical coordinates. Do not normalize, wrap, or
+    // crop them as images, and apply the sampler transforms exactly once.
+    const vec4 p = sampler->inTransform * vec4(coord[0], coord[1], coord[2], 0.f)
+        + sampler->inOffset;
+    return sampler->outTransform
+            * evaluateSpatialFieldSampler(*handler.fd, *sampler, vec3(p))
+        + sampler->outOffset;
+  }
+
+  const auto invSize = getInvSize3D(*sampler);
+  vec3 p{coord[0], coord[1], coord[2]};
+  if (!handleWrapping(p.x, invSize.x, wrapU, cropU)
+      || !handleWrapping(p.y, invSize.y, wrapV, cropV)
+      || !handleWrapping(p.z, invSize.z, wrapW, cropW))
+    return vec4(0.f);
+  return evaluateImageTextureSampler(*sampler, vec4(p, 0.f));
+}
 
 VISRTX_CALLABLE void tex_lookup_float4_3d(float (&result)[4],
     TextureHandler *textureHandler,
@@ -255,21 +299,8 @@ VISRTX_CALLABLE void tex_lookup_float4_3d(float (&result)[4],
     float const cropW[2],
     float frame)
 {
-  vec4 sample(0.0f);
-  if (tex_texture_isvalid(textureHandler, textureIdx)) {
-    auto samplerData = getSamplerData(
-        *textureHandler->fd, textureHandler->samplers[textureIdx - 1]);
-    auto invSize = getInvSize3D(samplerData);
-    ::float3 coords = {coord[0], coord[1], coord[2]};
-
-    if (handleWrapping(coords.x, invSize.x, wrapU, cropU)
-        && handleWrapping(coords.y, invSize.y, wrapV, cropV)
-        && handleWrapping(coords.z, invSize.z, wrapW, cropW))
-      sample = evaluateImageTextureSampler(
-          samplerData, vec4(coords.x, coords.y, coords.z, 0.0f));
-  }
-
-  storeResult(result, sample.x, sample.y, sample.z, sample.w);
+  storeResult(result, lookupTexture3D(
+      *textureHandler, textureIdx, coord, wrapU, wrapV, wrapW, cropU, cropV, cropW));
 }
 
 VISRTX_CALLABLE void tex_lookup_float3_3d(float (&result)[3],
@@ -284,21 +315,8 @@ VISRTX_CALLABLE void tex_lookup_float3_3d(float (&result)[3],
     float const cropW[2],
     float frame)
 {
-  vec3 sample(0.0f);
-  if (tex_texture_isvalid(textureHandler, textureIdx)) {
-    auto samplerData = getSamplerData(
-        *textureHandler->fd, textureHandler->samplers[textureIdx - 1]);
-    auto invSize = getInvSize3D(samplerData);
-    ::float3 coords = {coord[0], coord[1], coord[2]};
-
-    if (handleWrapping(coords.x, invSize.x, wrapU, cropU)
-        && handleWrapping(coords.y, invSize.y, wrapV, cropV)
-        && handleWrapping(coords.z, invSize.z, wrapW, cropW))
-      sample = evaluateImageTextureSampler(
-          samplerData, vec4(coords.x, coords.y, coords.z, 0.0f));
-  }
-
-  storeResult(result, sample.x, sample.y, sample.z);
+  storeResult(result, lookupTexture3D(
+      *textureHandler, textureIdx, coord, wrapU, wrapV, wrapW, cropU, cropV, cropW));
 }
 
 VISRTX_CALLABLE void tex_texel_float4_3d(float (&result)[4],
@@ -308,11 +326,10 @@ VISRTX_CALLABLE void tex_texel_float4_3d(float (&result)[4],
     float frame)
 {
   vec4 sample(0.0f);
-  if (tex_texture_isvalid(textureHandler, textureIdx)) {
-    auto samplerData = getSamplerData(
-        *textureHandler->fd, textureHandler->samplers[textureIdx - 1]);
+  const auto *sampler = textureSampler(*textureHandler, textureIdx);
+  if (sampler && sampler->type != SamplerType::SPATIAL_FIELD) {
     sample = evaluateImageTexelSampler(
-        samplerData, vec4(coord[0], coord[1], coord[2], 0.0f));
+        *sampler, vec4(coord[0], coord[1], coord[2], 0.0f));
   }
 
   storeResult(result, sample);
@@ -323,8 +340,9 @@ VISRTX_CALLABLE void tex_texel_float4_3d(float (&result)[4],
 VISRTX_CALLABLE bool tex_texture_isvalid(
     TextureHandler *textureHandler, mi::Uint32 texture_idx)
 {
-  return texture_idx != 0 && texture_idx <= textureHandler->numSamplers
-      && textureHandler->samplers[texture_idx - 1] != DeviceObjectIndex(~0);
+  const auto *sampler = textureSampler(*textureHandler, texture_idx);
+  return sampler && (sampler->type != SamplerType::SPATIAL_FIELD
+      || sampler->spatialField.index >= 0);
 }
 
 VISRTX_CALLABLE void tex_resolution_2d(int (&result)[2],
