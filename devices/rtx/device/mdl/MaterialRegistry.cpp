@@ -51,6 +51,10 @@
 #include <mi/neuraylib/itexture.h>
 #include <mi/neuraylib/version.h>
 
+#if MI_NEURAYLIB_API_VERSION >= 60
+#include <mi/neuraylib/icolor_space.h>
+#endif
+
 #include <fstream>
 #include <glm/fwd.hpp>
 
@@ -320,6 +324,17 @@ MaterialRegistry::compileMaterial(const std::string &moduleDbName,
         textureDesc.url = url;
     }
 
+#if MI_NEURAYLIB_API_VERSION >= 60
+    mi::base::Handle<const mi::neuraylib::IColor_space> colorSpace(
+        targetCode->get_texture_color_space(i));
+    // Match the SDK's legacy gamma projection: 2.2 gamma or a biased
+    // transfer curve maps to sRGB; everything else maps to linear here.
+    const bool isSrgb = colorSpace
+        && (colorSpace->get_gamma() == 2.2f
+            || colorSpace->get_linear_bias() != 0.f);
+    textureDesc.colorSpace =
+        isSrgb ? libmdl::ColorSpace::sRGB : libmdl::ColorSpace::Linear;
+#else
     switch (targetCode->get_texture_gamma(i)) {
     case mi::neuraylib::ITarget_code::GM_GAMMA_DEFAULT:
     case mi::neuraylib::ITarget_code::GM_GAMMA_LINEAR:
@@ -338,6 +353,7 @@ MaterialRegistry::compileMaterial(const std::string &moduleDbName,
     }
 #endif
     }
+#endif
 
     textureDescs.push_back(textureDesc);
   }
