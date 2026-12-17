@@ -257,6 +257,10 @@ struct Geometry : public RegisteredObject<GeometryGPUData>
   // recommits.
   bool m_areaDataValid{false};
   bool m_areaDataWanted{false};
+#ifdef USE_MDL
+  DeviceBuffer m_sceneDataBuffer;
+  uint32_t m_numSceneData{0};
+#endif
 };
 
 // Inlined definitions ////////////////////////////////////////////////////////
